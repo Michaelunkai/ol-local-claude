@@ -1,17 +1,22 @@
 <#
   install.ps1 - complete one-shot installer for the "ol" local-model Claude Code lane.
   Rebuilds the ENTIRE setup on a Windows 11 machine - even a freshly formatted one - and SKIPS anything
-  already installed. Self-contained: binaries (llama.cpp CUDA build + vision mmproj) come from this repo's
-  GitHub Release; the 20.2 GB model comes from the Ollama registry.
+  already installed. IDEMPOTENT + FAST: it first detects what is missing WITHOUT elevating; if nothing is
+  missing it prints status and returns to the shell in a second or two (no UAC, no re-download, no smoke test).
+  Only when something is actually missing does it elevate and install just that, showing real-time progress.
 
-  USAGE  (just run it - it self-elevates to Administrator if needed):
+  Self-contained: binaries (llama.cpp CUDA build + vision mmproj) come from this repo's GitHub Release;
+  the 20.2 GB model comes from the Ollama registry. Works on Windows PowerShell 5.1 and PowerShell 7+.
+
+  USAGE  (just run it - it self-elevates only if it has real work to do):
       irm https://raw.githubusercontent.com/Michaelunkai/ol-local-claude/master/installer/install.ps1 | iex
     or, from a clone:
       .\installer\install.ps1
       .\installer\install.ps1 -Root 'D:\ai'          # custom install root (all paths rewritten)
       .\installer\install.ps1 -TavilyKey 'tvly-...'  # preload web-search key (optional)
+      .\installer\install.ps1 -Force                 # redeploy runtime files + run smoke test even if present
       .\installer\install.ps1 -SkipModel             # everything except the 20 GB pull
-      .\installer\install.ps1 -NoSmokeTest           # skip the end-to-end verification run
+      .\installer\install.ps1 -NoSmokeTest           # never run the end-to-end verification run
 
   The only true prerequisite a script cannot create: an NVIDIA GPU (16 GB VRAM class for full speed).
   Everything else - driver (best effort), Node, Ollama, Claude Code, llama.cpp, the model - is installed here.
@@ -20,32 +25,34 @@
 param(
   [string]$Root,
   [string]$TavilyKey,
+  [switch]$Force,
   [switch]$SkipModel,
   [switch]$SkipDeps,
   [switch]$NoSmokeTest
 )
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
 $REPO = 'Michaelunkai/ol-local-claude'
 $ASSETS = "https://github.com/$REPO/releases/download/assets-v1"
 $RAW = "https://raw.githubusercontent.com/$REPO/master"
+$INSTALL_CMD = "irm $RAW/installer/install.ps1 | iex"
 function Say($m, $c = 'Cyan') { Write-Host "[ol-install] $m" -ForegroundColor $c }
 function Warn($m) { Write-Host "[ol-install] $m" -ForegroundColor Yellow }
 function Die($m) { Write-Host "[ol-install] ERROR: $m" -ForegroundColor Red; exit 1 }
 function Have($exe) { return [bool](Get-Command $exe -ErrorAction SilentlyContinue) }
 function Refresh-Path { $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User') }
-function Dl($url, $out) { for ($i=0;$i -lt 3;$i++){ try { Invoke-WebRequest $url -OutFile $out; return $true } catch { Start-Sleep 2 } } return $false }
-
-# ---- self-elevate to Administrator ---------------------------------------------
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  Say 'elevating to Administrator...'
-  $argline = @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$PSCommandPath`"")
-  foreach ($k in $PSBoundParameters.Keys) { $v = $PSBoundParameters[$k]; if ($v -is [switch]) { if ($v) { $argline += "-$k" } } else { $argline += "-$k"; $argline += "`"$v`"" } }
-  Start-Process powershell -Verb RunAs -ArgumentList $argline
-  return
+$CurlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+# Dl: real-time progress. curl.exe (ships with Win10 1803+/Win11) draws a live progress bar; IWR is the fallback.
+function Dl($url, $out) {
+  if (Test-Path $CurlExe) {
+    for ($i = 0; $i -lt 3; $i++) { & $CurlExe -L --fail --progress-bar -o $out $url; if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) { return $true }; Start-Sleep 2 }
+  }
+  $pp = $ProgressPreference; $ProgressPreference = 'Continue'
+  try { for ($i = 0; $i -lt 3; $i++) { try { Invoke-WebRequest $url -OutFile $out; return $true } catch { Start-Sleep 2 } } }
+  finally { $ProgressPreference = $pp }
+  return $false
 }
 
-# ---- resolve the install layout -------------------------------------------------
+# ---- resolve the install layout (no admin needed) ------------------------------
 if (-not $Root) { $Root = if (Test-Path 'F:\') { 'F:\backup' } else { 'C:\ai-ol' } }
 $Root      = $Root.TrimEnd('\')
 $ToolsDir  = Join-Path $Root 'AI\aireb-tools'
@@ -55,6 +62,59 @@ $OllamaDir = Join-Path $Root 'windowsapps\installed\ollama'
 $CredDir   = Join-Path $Root 'windowsapps\credentials'
 $ModelsDir = Join-Path $OllamaDir 'models'
 $LlamaBuild = Join-Path $LlamaDir 'b12962'
+$LlamaServer = Join-Path $LlamaBuild 'llama-server.exe'
+$mmproj = Join-Path $LlamaDir 'models\qwen3.6-35b-a3b-mmproj-F16.gguf'
+$laneFile = Join-Path $LaneDir 'aireb-lanes.ps1'
+$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','aireb-lanes.ps1')
+$profilePath = $PROFILE.CurrentUserAllHosts
+# the lane may already be wired in ANY of the user's profile files (this repo's installs use AllHosts, but an
+# existing box can wire it from Microsoft.PowerShell_profile.ps1 etc.). Treat wired-anywhere as done so a re-run is a no-op.
+$profileCandidates = @($PROFILE.CurrentUserAllHosts, $PROFILE.CurrentUserCurrentHost)
+try { $docs = [Environment]::GetFolderPath('MyDocuments'); if ($docs) { foreach ($sub in @('PowerShell\profile.ps1','PowerShell\Microsoft.PowerShell_profile.ps1','WindowsPowerShell\profile.ps1','WindowsPowerShell\Microsoft.PowerShell_profile.ps1')) { $profileCandidates += (Join-Path $docs $sub) } } } catch {}
+$profileCandidates = $profileCandidates | Select-Object -Unique
+function Test-LaneWired { foreach ($pc in $profileCandidates) { if ((Test-Path $pc) -and (Select-String -LiteralPath $pc -SimpleMatch 'aireb-lanes.ps1' -Quiet -ErrorAction SilentlyContinue)) { return $true } } return $false }
+
+# ---- DETECT what is missing (fast, unelevated) ---------------------------------
+$missing = New-Object System.Collections.Generic.List[string]
+if (-not $SkipDeps) {
+  if (-not (Have node))   { [void]$missing.Add('Node.js') }
+  if (-not (Have ollama)) { [void]$missing.Add('Ollama') }
+  if (-not (Have claude)) { [void]$missing.Add('Claude Code') }
+}
+if (-not (Test-Path $LlamaServer)) { [void]$missing.Add('llama.cpp build') }
+if (-not (Test-Path $mmproj))      { [void]$missing.Add('vision mmproj') }
+$runtimeMissing = @($runtimeFiles | Where-Object { $f = $_; $dest = if ($f -eq 'aireb-lanes.ps1') { Join-Path $LaneDir $f } else { Join-Path $ToolsDir $f }; -not (Test-Path $dest) })
+if ($runtimeMissing.Count -gt 0) { [void]$missing.Add("runtime files ($($runtimeMissing.Count))") }
+$modelPresent = $false
+if (Have ollama) { try { if (& ollama list 2>$null | Select-String 'huihui-qwen3.6-35b-a3b') { $modelPresent = $true } } catch {} }
+if (-not $SkipModel -and -not $modelPresent) { [void]$missing.Add('model (20.2 GB)') }
+if (-not (Test-LaneWired)) { [void]$missing.Add('profile wiring') }
+
+# ---- FAST PATH: nothing missing -> return to shell immediately -----------------
+if ($missing.Count -eq 0 -and -not $Force) {
+  Say "everything already installed at $Root - nothing to do." 'Green'
+  Say "Run the lane:        ol" 'Green'
+  Say "Re-run installer:    $INSTALL_CMD" 'Green'
+  return
+}
+Say ("need to install: " + ($missing -join ', ')) 'Yellow'
+
+# ---- elevate to Administrator only now (real work to do) -----------------------
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Say 'elevating to Administrator...'
+  $self = $PSCommandPath
+  if (-not $self -or -not (Test-Path $self)) {   # running from `irm | iex`: no file on disk -> stage one
+    $self = Join-Path $env:TEMP 'ol-install.ps1'
+    try { (New-Object Net.WebClient).DownloadString("$RAW/installer/install.ps1") | Set-Content -LiteralPath $self -Encoding UTF8 } catch { Die "cannot stage installer for elevation: $($_.Exception.Message)" }
+  }
+  $argline = @('-NoProfile','-ExecutionPolicy','Bypass','-File', "`"$self`"")
+  foreach ($k in $PSBoundParameters.Keys) { $v = $PSBoundParameters[$k]; if ($v -is [switch]) { if ($v) { $argline += "-$k" } } else { $argline += "-$k"; $argline += "`"$v`"" } }
+  if (-not $PSBoundParameters.ContainsKey('Root')) { $argline += '-Root'; $argline += "`"$Root`"" }   # pin resolved root across elevation
+  Start-Process powershell -Verb RunAs -ArgumentList $argline
+  return
+}
+
+$changed = $false
 Say "install root: $Root"
 foreach ($d in @($ToolsDir,$LaneDir,$LlamaDir,$OllamaDir,$CredDir,$ModelsDir,$LlamaBuild,(Join-Path $ToolsDir 'ol-sessions'),(Join-Path $CredDir 'Tavily'),(Join-Path $LlamaDir 'models'))) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 
@@ -70,34 +130,34 @@ else {
 }
 
 # ---- winget bootstrap -----------------------------------------------------------
-if (-not (Have winget)) {
+if (-not (Have winget) -and -not $SkipDeps -and (($missing -join ',') -match 'Node|Ollama')) {
   Warn 'winget (App Installer) missing - installing it...'
   try { $b = Join-Path $env:TEMP 'appinst.msixbundle'; if (Dl 'https://aka.ms/getwinget' $b) { Add-AppxPackage -Path $b; Refresh-Path } } catch { Warn 'winget install failed; falling back to direct downloads.' }
 }
 
 # ---- deps: Node, Ollama, Claude Code (skip if present) --------------------------
 if (-not $SkipDeps) {
-  if (-not (Have node)) { Say 'installing Node.js LTS...'
+  if (-not (Have node)) { Say 'installing Node.js LTS...'; $changed = $true
     if (Have winget) { winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements --silent }
     else { $n = Join-Path $env:TEMP 'node.msi'; if (Dl 'https://nodejs.org/dist/v22.11.0/node-v22.11.0-x64.msi' $n) { Start-Process msiexec -ArgumentList "/i `"$n`" /qn" -Wait } }
     Refresh-Path
   } else { Say "Node present ($(node --version)) - skip." }
   if (-not (Have node)) { Die 'Node.js not on PATH - open a new terminal and re-run.' }
 
-  if (-not (Have ollama)) { Say 'installing Ollama...'
+  if (-not (Have ollama)) { Say 'installing Ollama...'; $changed = $true
     if (Have winget) { winget install -e --id Ollama.Ollama --accept-source-agreements --accept-package-agreements --silent }
     else { $o = Join-Path $env:TEMP 'OllamaSetup.exe'; if (Dl 'https://ollama.com/download/OllamaSetup.exe' $o) { Start-Process $o -ArgumentList '/VERYSILENT' -Wait } }
     Refresh-Path
   } else { Say 'Ollama present - skip.' }
 
-  if (-not (Have claude)) { Say 'installing Claude Code CLI...'; npm install -g @anthropic-ai/claude-code 2>&1 | Out-Null; Refresh-Path }
+  if (-not (Have claude)) { Say 'installing Claude Code CLI...'; $changed = $true; npm install -g @anthropic-ai/claude-code 2>&1 | Out-Null; Refresh-Path }
   else { Say 'Claude Code present - skip.' }
   if (-not (Have claude)) { Warn 'claude not on PATH yet - a new terminal may be needed.' }
 } else { Say 'skipping dependency install (-SkipDeps)' }
 
 # ---- llama.cpp build (from this repo's Release; upstream fallback) --------------
-if (-not (Test-Path (Join-Path $LlamaBuild 'llama-server.exe'))) {
-  Say 'downloading llama.cpp b12962 CUDA build...'
+if (-not (Test-Path $LlamaServer)) {
+  Say 'downloading llama.cpp b12962 CUDA build...'; $changed = $true
   $zip = Join-Path $env:TEMP 'llama-b12962-cuda.zip'
   if (Dl "$ASSETS/llama-b12962-cuda.zip" $zip) { Expand-Archive -Path $zip -DestinationPath $LlamaBuild -Force; Say 'llama.cpp build installed.' }
   else {
@@ -113,26 +173,27 @@ if (-not (Test-Path (Join-Path $LlamaBuild 'llama-server.exe'))) {
     } catch { Die "could not obtain llama.cpp build: $($_.Exception.Message)" }
   }
 } else { Say 'llama.cpp build already present - skip.' }
-if (-not (Test-Path (Join-Path $LlamaBuild 'llama-server.exe'))) { Die 'llama-server.exe missing after download.' }
+if (-not (Test-Path $LlamaServer)) { Die 'llama-server.exe missing after download.' }
 
 # ---- vision mmproj (from Release) ----------------------------------------------
-$mmproj = Join-Path $LlamaDir 'models\qwen3.6-35b-a3b-mmproj-F16.gguf'
-if (-not (Test-Path $mmproj)) { Say 'downloading vision projector (mmproj, ~858 MB)...'; if (-not (Dl "$ASSETS/qwen3.6-35b-a3b-mmproj-F16.gguf" $mmproj)) { Warn 'mmproj download failed - vision disabled; text still works.' } }
+if (-not (Test-Path $mmproj)) { Say 'downloading vision projector (mmproj, ~858 MB)...'; $changed = $true; if (-not (Dl "$ASSETS/qwen3.6-35b-a3b-mmproj-F16.gguf" $mmproj)) { Warn 'mmproj download failed - vision disabled; text still works.' } }
 else { Say 'mmproj already present - skip.' }
 
-# ---- deploy runtime files (from clone if present, else fetch from RAW) ----------
-Say 'deploying config/runtime files...'
-$files = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','aireb-lanes.ps1')
-$localSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'runtime'
-$rewrite = ($Root -ne 'F:\backup'); $fwdRoot = $Root -replace '\\','/'
-foreach ($f in $files) {
-  $text = $null
-  if (Test-Path (Join-Path $localSrc $f)) { $text = Get-Content (Join-Path $localSrc $f) -Raw }
-  else { try { $text = (Invoke-WebRequest "$RAW/runtime/$f").Content } catch { Warn "could not fetch $f"; continue } }
-  if ($rewrite) { $text = $text -replace [regex]::Escape('F:/backup'), $fwdRoot -replace [regex]::Escape('F:\backup'), $Root }
-  $dest = if ($f -eq 'aireb-lanes.ps1') { Join-Path $LaneDir $f } else { Join-Path $ToolsDir $f }
-  Set-Content -LiteralPath $dest -Value $text -NoNewline -Encoding UTF8
-}
+# ---- deploy runtime files (only if missing, or -Force) --------------------------
+if ($runtimeMissing.Count -gt 0 -or $Force) {
+  Say 'deploying config/runtime files...'; $changed = $true
+  $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $PSCommandPath -ErrorAction SilentlyContinue }
+  $localSrc = if ($scriptDir) { Join-Path (Split-Path -Parent $scriptDir) 'runtime' } else { $null }
+  $rewrite = ($Root -ne 'F:\backup'); $fwdRoot = $Root -replace '\\','/'
+  foreach ($f in $runtimeFiles) {
+    $text = $null
+    if ($localSrc -and (Test-Path (Join-Path $localSrc $f))) { $text = Get-Content (Join-Path $localSrc $f) -Raw }
+    else { try { $text = (Invoke-WebRequest "$RAW/runtime/$f").Content } catch { Warn "could not fetch $f"; continue } }
+    if ($rewrite) { $text = $text -replace [regex]::Escape('F:/backup'), $fwdRoot -replace [regex]::Escape('F:\backup'), $Root }
+    $dest = if ($f -eq 'aireb-lanes.ps1') { Join-Path $LaneDir $f } else { Join-Path $ToolsDir $f }
+    Set-Content -LiteralPath $dest -Value $text -NoNewline -Encoding UTF8
+  }
+} else { Say 'runtime files already present - skip.' }
 
 # ---- point engines at real exe locations + persist env -------------------------
 $ollamaExe = (Get-Command ollama -ErrorAction SilentlyContinue).Source; if (-not $ollamaExe) { $ollamaExe = Join-Path $OllamaDir 'ollama.exe' }
@@ -140,33 +201,36 @@ $ollamaExe = (Get-Command ollama -ErrorAction SilentlyContinue).Source; if (-not
 [Environment]::SetEnvironmentVariable('OLLAMA_MODELS', $ModelsDir, 'User')
 $env:OLLAMA_MODELS = $ModelsDir; $env:OL_OLLAMA_EXE = $ollamaExe
 
-# ---- web-search key (optional) -------------------------------------------------
+# ---- web-search key (optional; prompt at most once, never on the fast path) -----
 $tavFile = Join-Path $CredDir 'Tavily\api.txt'
-if (-not $TavilyKey -and -not (Test-Path $tavFile)) { $TavilyKey = Read-Host 'Tavily API key for web search (optional - Enter to skip; search still works via Google/Brave/Bing)' }
+$tavSkip = Join-Path $CredDir 'Tavily\.no-key'
+if (-not $TavilyKey -and -not (Test-Path $tavFile) -and -not (Test-Path $tavSkip) -and [Environment]::UserInteractive) {
+  $TavilyKey = Read-Host 'Tavily API key for web search (optional - Enter to skip; search still works via Google/Brave/Bing)'
+  if (-not $TavilyKey) { New-Item -ItemType File -Force -Path $tavSkip | Out-Null }
+}
 if ($TavilyKey) { Set-Content -LiteralPath $tavFile -Value $TavilyKey.Trim() -NoNewline -Encoding ASCII; Say 'web-search key saved.' }
 
 # ---- pull the model (skip if present) ------------------------------------------
 if (-not $SkipModel) {
-  $already = $null; try { $already = & $ollamaExe list 2>$null | Select-String 'huihui-qwen3.6-35b-a3b' } catch {}
-  if ($already) { Say 'model already pulled - skip.' }
-  else { Say 'pulling model huihui-qwen3.6-35b-a3b:q4_k (~20.2 GB)...'; & $ollamaExe pull huihui-qwen3.6-35b-a3b:q4_k }
+  if (-not $modelPresent) { try { if (& $ollamaExe list 2>$null | Select-String 'huihui-qwen3.6-35b-a3b') { $modelPresent = $true } } catch {} }  # re-check now the daemon is reachable
+  if ($modelPresent) { Say 'model already pulled - skip.' }
+  else { Say 'pulling model huihui-qwen3.6-35b-a3b:q4_k (~20.2 GB)...'; $changed = $true; & $ollamaExe pull huihui-qwen3.6-35b-a3b:q4_k }
 } else { Warn 'skipped model pull (-SkipModel).' }
 
 # ---- wire the profile so `ol` exists -------------------------------------------
-$laneFile = Join-Path $LaneDir 'aireb-lanes.ps1'
-$profilePath = $PROFILE.CurrentUserAllHosts
 New-Item -ItemType Directory -Force -Path (Split-Path $profilePath) | Out-Null
 if (-not (Test-Path $profilePath)) { New-Item -ItemType File -Path $profilePath | Out-Null }
-if (-not (Select-String -LiteralPath $profilePath -SimpleMatch $laneFile -Quiet)) {
+if (-not (Test-LaneWired)) {
   Add-Content -LiteralPath $profilePath -Value "`n# ol local-model Claude Code lane`nif (Test-Path -LiteralPath '$laneFile') { . '$laneFile' }"
-  Say "profile wired: $profilePath"
+  Say "profile wired: $profilePath"; $changed = $true
 } else { Say 'profile already wires the lane - skip.' }
 
 # ---- scripts parse-check -------------------------------------------------------
 foreach ($f in @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','websearch-mcp.mjs')) { $p = Join-Path $ToolsDir $f; if (Test-Path $p) { & node -c $p; if ($LASTEXITCODE -ne 0) { Warn "$f failed node -c" } } }
 
 # ---- END-TO-END SMOKE TEST: prove the engine + model + config actually run -----
-if (-not $NoSmokeTest -and -not $SkipModel) {
+# runs only when something was installed this run (or -Force); a no-op re-run never pays the 20 GB load.
+if (-not $NoSmokeTest -and -not $SkipModel -and ($changed -or $Force)) {
   Say 'smoke test: starting llama.cpp on the model and generating...'
   $cfg = Get-Content (Join-Path $ToolsDir 'ol-llama.json') -Raw | ConvertFrom-Json
   $blobMan = Join-Path $ModelsDir 'manifests\registry.ollama.ai\library\huihui-qwen3.6-35b-a3b\q4_k'
@@ -190,5 +254,6 @@ if (-not $NoSmokeTest -and -not $SkipModel) {
 }
 
 Say '================ DONE ================' 'Green'
-Say 'Open a NEW PowerShell window and run:  ol' 'Green'
 if ($rewrite) { Say "Paths rewritten from F:\backup to $Root." 'Green' }
+Say "Open a NEW PowerShell window and run:   ol" 'Green'
+Say "Re-run this installer any time:          $INSTALL_CMD" 'Green'
