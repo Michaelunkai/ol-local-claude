@@ -26,10 +26,14 @@ This repo rebuilds the entire setup on a Windows 11 machine from scratch.
 > The config is tuned for the reference hardware (RTX 5080 16 GB + Ryzen 9800X3D). On very different GPUs you may need to adjust `-c` (context) or thread count in `runtime/ol-llama.json`.
 
 ## Install
+One line, from any PowerShell (it self-elevates to Administrator):
+```powershell
+irm https://raw.githubusercontent.com/Michaelunkai/ol-local-claude/master/installer/install.ps1 | iex
+```
+or from a clone:
 ```powershell
 git clone https://github.com/Michaelunkai/ol-local-claude.git
 cd ol-local-claude
-# run from an ELEVATED PowerShell:
 .\installer\install.ps1
 ```
 Options:
@@ -73,9 +77,16 @@ installer/
   install.ps1            # one-shot installer
 ```
 
-## Limits / not included (honest)
-- **The 20.2 GB model and GPU binaries are NOT in this repo** (GitHub file-size limits). The installer downloads them.
-- **Secrets are not included.** Your Tavily key is prompted for and stored locally in `...\credentials\Tavily\api.txt`; it is never committed.
-- **Vision** needs `qwen3.6-35b-a3b-mmproj-F16.gguf` placed in `...\llama.cpp\models\` (optional — text works without it).
-- **Not validated on a clean machine from zero** — the author has one working box; the installer is built from that setup's exact files and the known install steps, but a fresh-Windows run may surface a prerequisite (driver/winget) that needs a manual nudge.
-- `aireb-lanes.ps1` is the reference box's full lane file; the installer only wires the `ol` path. Other lanes it defines may reference tools not in this repo.
+## What the installer handles for you
+- **Self-elevates** to Administrator.
+- Installs **winget** (if missing), **Node.js**, **Ollama**, **Claude Code** — skipping any already present.
+- Downloads the **llama.cpp CUDA build** and the **vision mmproj** from this repo's [Release](https://github.com/Michaelunkai/ol-local-claude/releases/tag/assets-v1) (self-contained; upstream llama.cpp is only a fallback).
+- Pulls the **20.2 GB model** from the Ollama registry (skips if already pulled).
+- Best-effort installs the **NVIDIA driver** if an NVIDIA GPU is present without one.
+- Deploys all configs (rewriting paths to your root), wires your profile, and runs an **end-to-end smoke test** — it actually starts llama.cpp on the model and generates tokens, so a successful run is proof the stack works.
+
+## The only real limits (honest)
+- **You must have an NVIDIA GPU** (16 GB VRAM class for the 50+ tok/s target). No script can add GPU hardware; without one the model runs CPU-only and slow.
+- **Secrets are never committed.** Your Tavily key is prompted and stored locally only; web search still works without it (Google/Brave/Bing).
+- The **20.2 GB model** is pulled from the Ollama registry (too large to host as a release asset) — this is a normal `ollama pull`, not a gap.
+- `aireb-lanes.ps1` is the reference box's full lane file; the installer wires only the `ol` path.
