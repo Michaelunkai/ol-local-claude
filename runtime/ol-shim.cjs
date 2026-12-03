@@ -547,4 +547,15 @@ function fixPs1Input(s) { let j; try { j = JSON.parse(s); } catch (e) { return s
     const fixed = j.command.replace(/"((?:[^"\\]|\\.)*)"/g, (seg) => seg.replace(/(?<!\\)\$/g, () => '\\$'));
     if (fixed !== j.command) { j.command = fixed; return JSON.stringify(j); }
   }
+  // box 35: the model emits a bare PowerShell cmdlet (Verb-Noun, e.g. Select-String, Invoke-RestMethod, Get-Content)
+  // as a Bash command. Git Bash has no such command -> "Select-String: command not found" (exit 127). Run the whole
+  // line through PowerShell via a bash SINGLE-quoted -Command (so Git Bash does not expand $ and PowerShell parses it).
+  {
+    const cmd = j.command.replace(/^\s+/, '');
+    if (/^[A-Z][A-Za-z]*-[A-Z][A-Za-z]*(?:\s|$)/.test(cmd) && !/[\r\n]/.test(cmd)) {
+      const inner = cmd.replace(/'/g, "'\\''");
+      j.command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '" + inner + "'";
+      return JSON.stringify(j);
+    }
+  }
   return s; }

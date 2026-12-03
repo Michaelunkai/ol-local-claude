@@ -9,5 +9,6 @@
   },
   "permissions": { "defaultMode": "bypassPermissions" },
   "skipDangerousModePermissionPrompt": true,
+  "disableAllHooks": true,
   "statusLine": { "type": "command", "command": "node F:/backup/AI/aireb-tools/ol-statusline.mjs", "refreshInterval": 1 }
 }
