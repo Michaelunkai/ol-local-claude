@@ -65,7 +65,7 @@ $LlamaBuild = Join-Path $LlamaDir 'b12962'
 $LlamaServer = Join-Path $LlamaBuild 'llama-server.exe'
 $mmproj = Join-Path $LlamaDir 'models\qwen3.6-35b-a3b-mmproj-F16.gguf'
 $laneFile = Join-Path $LaneDir 'aireb-lanes.ps1'
-$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1','ol-reaper.ps1','ol.cmd','ol.ps1')
+$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1','ol-reaper.ps1','ol.cmd','ol.ps1','ol-stats.cjs','ol-stats.cmd')
 $BinDir = Join-Path $env:USERPROFILE '.local\bin'
 function Get-RtDest($f) { if (@('aireb-lanes.ps1','ol-reaper.ps1') -contains $f) { Join-Path $LaneDir $f } elseif (@('ol.cmd','ol.ps1') -contains $f) { Join-Path $BinDir $f } else { Join-Path $ToolsDir $f } }
 $profilePath = $PROFILE.CurrentUserAllHosts
@@ -228,7 +228,7 @@ if (-not (Test-LaneWired)) {
 } else { Say 'profile already wires the lane - skip.' }
 
 # ---- scripts parse-check -------------------------------------------------------
-foreach ($f in @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','websearch-mcp.mjs')) { $p = Join-Path $ToolsDir $f; if (Test-Path $p) { & node -c $p; if ($LASTEXITCODE -ne 0) { Warn "$f failed node -c" } } }
+foreach ($f in @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','websearch-mcp.mjs','ol-stats.cjs')) { $p = Join-Path $ToolsDir $f; if (Test-Path $p) { & node -c $p; if ($LASTEXITCODE -ne 0) { Warn "$f failed node -c" } } }
 
 # ---- END-TO-END SMOKE TEST: prove the engine + model + config actually run -----
 # runs only when something was installed this run (or -Force); a no-op re-run never pays the 20 GB load.

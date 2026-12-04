@@ -123,3 +123,4 @@ STOP + ROOT WRITE (2026-12-04, ralp boxes 11-12, user: 'Every single possible op
 - ol parity with ol2/normal claude: `ol.cmd` / `ol.ps1` wrappers in `~/.local/bin` run the `ol` function from any cmd / PowerShell 5.1 / pwsh; aireb-lanes.ps1 adds an `ol` doctor and puts python on the lane PATH.
 - Installer: install.ps1 deploys ol.cmd/ol.ps1 to `~\.local\bin`; fixed lane-file destination check (`-contains`; lane files now land in AI-Rebuild).
 - Repo sync rule unchanged: verify, copy into repo runtime/, commit+push (https://github.com/Michaelunkai/ol-local-claude).
+- Shim stats: `ol-stats.cmd` / `ol-stats.cjs [N] [logfile]` (in aireb-tools) print per-request ttft, tok/s and token counts from the shim log; installed with the runtime files.
