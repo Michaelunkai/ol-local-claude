@@ -170,8 +170,10 @@ async function doSearch(q, max, allowed, blocked) {
     ['lib', async () => { const r = await lib.search(engineQ, { max, timeoutMs: 6000 }); if (!r.results.length) throw new Error(r.errors.join('; ')); errors.push(...r.errors); return { engine: r.engine, results: r.results }; }],
   ];
   const merged = [], used = [], seen = new Set();
+  const forceFail = String(process.env.OL_WEB_FAIL || '').split(',').map((x) => x.trim()).filter(Boolean);   // test knob: simulate provider failure
   for (const [name, fn] of engines) {
     if (merged.length >= MERGE_MIN) break;
+    if (forceFail.includes(name)) { errors.push(name + ': forced failure (OL_WEB_FAIL)'); continue; }
     if (name === 'lib' && merged.length >= 3) break;   // brave/bing over HTTP: only when the page is still very thin
     try {
       let r = await fn();

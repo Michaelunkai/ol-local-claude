@@ -56,7 +56,7 @@ const ensureOllama = () => starting || (starting = (async () => {
   for (let i = 0; i < 60; i++) { if (await ping()) return true; await new Promise((r) => setTimeout(r, 500)); }
   return false;
 })().finally(() => { starting = null; }));
-process.on('uncaughtException', (e) => { try { fs.appendFileSync(LOG || (require('os').tmpdir() + '/ol-shim-crash.log'), new Date().toISOString() + ' uncaught ' + (e && e.stack) + NL); } catch (x) { } }); // never die mid-session
+process.on('uncaughtException', (e) => { try { fs.appendFileSync(LOG || (require('os').tmpdir() + '/ol-shim-crash.log'), redact(new Date().toISOString() + ' uncaught ' + (e && e.stack)) + NL); } catch (x) { } }); // never die mid-session
 let dropStreak = 0;   // consecutive main requests where the repeat guard fired (escalation)
 // 2026-12-03 nudge-loop fix: nudges given per user request ACROSS Claude Code requests + the text-only answers that were nudged.
 // Loop seen: "run echo X, reply with the output" -> answer "X" -> nudge -> Bash again -> answer "X" -> nudge ... forever.
@@ -102,7 +102,16 @@ const mreq = (opts, cb) => {
 };
 mWrite();
 const GOAL_NUDGE_MAX = +(process.env.OL_SHIM_GOAL_NUDGES || 3);
-const log = (s) => { if (LOG) try { fs.appendFileSync(LOG, s + NL); } catch (e) { } };
+// box 74: logs never hold secrets. Redact API keys/tokens before any write.
+const redact = (s) => String(s)
+  .replace(/sk-ant-[A-Za-z0-9_-]{8,}/g, 'sk-ant-[REDACTED]').replace(/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-[REDACTED]')
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/gi, '$1 [REDACTED]')
+  .replace(/(x-api-key|api[_-]?key|authorization|auth[_-]?token|secret|password)(["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"',}]{6,}/gi, '$1$2[REDACTED]')
+  .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, 'gh_[REDACTED]').replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, 'gh_[REDACTED]')
+  .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 'AKIA[REDACTED]').replace(/\bAIza[0-9A-Za-z_-]{30,}/g, 'AIza[REDACTED]')
+  .replace(/\b[0-9a-fA-F]{32,}\b/g, '[REDACTED-HEX]')
+  .replace(/\b(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{40,}\b/g, '[REDACTED-TOKEN]');
+const log = (s) => { if (LOG) try { fs.appendFileSync(LOG, redact(s) + NL); } catch (e) { } };
 // fix D: a tool call written as text (Qwen XML or JSON inside <tool_call>) -> { name, input } when the name is a real tool
 const parseFakeTool = (text, bodyX, escT) => {
   let names = [], tl = [];
@@ -197,6 +206,39 @@ http.createServer((req, res) => {
             const capped = lastR && !lastR.err && /\[ol-shim SPEED\]/.test(lastR.t);   // a capped drive scan already told it: answer now
             if (capped && process.env.OL_SHIM_SAME_OK !== '0') { dropStreak = ESC_N; log('   SPEED: capped scan result in hand -> answer now'); }
             const a2 = j.messages.filter((m) => m.role === 'assistant').slice(-2).map(nsig); if (process.env.OL_SHIM_SAME_OK !== '0' && a2.length === 2 && a2[0] && a2[0] === a2[1] && lastR && !lastR.err) { dropStreak = ESC_N; log('   SPEED: same successful tool call twice -> answer now'); } }
+          // ralp box 17 (user 2026-12-04 screenshot: 4x 'fork(...) Error: Fork is not available inside a forked worker', each with a new description so the
+          // repeat guard above never matched): a tool that FAILED twice with the same error (or once with a 'not available' error) is taken away for the
+          // rest of the session's requests and the model is told to do that work directly with its other tools.
+          // ralp box 5 (t20todo2: the CLAUDE.md rule 'Own screen for GUI/browser work: first call mcp__computer-use-mcp__start_computer' sent the local
+          // model into Skill/ToolSearch/cu-up.ps1 loops when that MCP is not connected): when no start_computer tool exists, the rule is cut from the context.
+          if (!(Array.isArray(j.tools) && j.tools.some((t) => t && /start_computer/.test(t.name || '')))) {
+            const rx = /-?\s*Own screen for GUI\/browser work:[\s\S]*?(?:real apps or logins\.|$)/g;
+            const cut = (x) => (typeof x === 'string' && x.includes('Own screen for GUI')) ? x.replace(rx, '- GUI apps you build: launch them with Start-Process (no computer-use session is available here).') : x;
+            if (typeof j.system === 'string') j.system = cut(j.system); else if (Array.isArray(j.system)) for (const b of j.system) if (b && typeof b.text === 'string') b.text = cut(b.text);
+            for (const m of j.messages) { if (typeof m.content === 'string') m.content = cut(m.content); else if (Array.isArray(m.content)) for (const b of m.content) if (b && b.type === 'text') b.text = cut(b.text); }
+          }
+          if (Array.isArray(j.tools) && process.env.OL_SHIM_FAILTOOL !== '0') {
+            const nm = new Map(), cnt = new Map();
+            for (const m of j.messages) if (Array.isArray(m.content)) for (const b of m.content) {
+              if (b.type === 'tool_use') nm.set(b.id, b.name);
+              else if (b.type === 'tool_result' && b.is_error) {
+                const t = (typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((x) => x.text || '').join(' ') : '').replace(/\s+/g, ' ').trim().slice(0, 160);
+                const n = nm.get(b.tool_use_id); if (!n) continue;
+                const k = n + '\u0000' + t; cnt.set(k, (cnt.get(k) || 0) + (/not available|not supported|no such tool|unknown tool|is not enabled|disabled/i.test(t) ? 2 : 1));
+              }
+            }
+            const bad = new Map(); for (const [k, c] of cnt) if (c >= 2) { const [n, t] = k.split('\u0000'); if (!/^(Write|Edit|MultiEdit|Read|PowerShell|Bash|Glob|Grep|NotebookEdit)$/.test(n) && !bad.has(n)) bad.set(n, t); }   // core tools are never taken away
+            if (bad.size) {
+              const before = j.tools.length; j.tools = j.tools.filter((t) => !bad.has(t && t.name));
+              if (j.tools.length < before) {
+                const lu = j.messages[j.messages.length - 1];
+                const why = [...bad].map(([n, t]) => n + ' (' + JSON.stringify(t.slice(0, 120)) + ')').join(', ');
+                if (lu && lu.role === 'user' && Array.isArray(lu.content)) lu.content.push({ type: 'text', text: '[ol-shim] These tools keep failing and are now removed: ' + why + '. Do NOT try them again in any form (no fork, no agent, no other wrapper). Do the work yourself, directly, with Write / Edit / Read / PowerShell / Bash, then verify it with a real command.' });
+                log('   FAILTOOL: removed ' + why.slice(0, 200));
+              }
+              if (!j.tools.length) { delete j.tools; delete j.tool_choice; }
+            }
+          }
           if (dropStreak >= ESC_N) {
             // d8x6r run1: tools off + isMain=false -> model printed fake <tool_call> text, nudge skipped, goal ended mid-way.
             // keep isMain; remember the tools so a fake-tool / not-done answer is re-asked WITH tools (nudge path).
@@ -288,7 +330,7 @@ http.createServer((req, res) => {
     // call ended a Write task): an end_turn with text but no tool call, when the text announces
     // an action ("I'll ...", ends with ':') or the user asked for an action and no tool was used
     // yet -> splice in a re-ask with the text as the assistant turn + a "call the tool now" nudge.
-    let nudgeTries = 0, askBack = false;
+    let nudgeTries = 0, askBack = false, stuckMsg = '';
     let crashTries = 0; const CRASH_TRIES = +(process.env.OL_SHIM_CRASH_TRIES || 4);
     const NUDGE_TRIES = +(process.env.OL_SHIM_NUDGE_TRIES || 3);
     const needsTool = (bodyX, text) => {
@@ -315,13 +357,36 @@ http.createServer((req, res) => {
       // ralp D8 (22:33 PS5 long goal: Write a, Write b, then text-only end_turn, c/run/summary never done):
       // after tools were used, a text-only stop of an action task that does not claim completion is mid-goal -> nudge.
       // ralp box 15: a goal that names the marker "GOAL DONE" is done only on that exact phrase (no loose "completed a.ps1" stop)
-      const claimsDone = /GOAL DONE/.test(utext) ? /GOAL DONE/.test(String(text)) : /\b(done|complete[ds]?|completed|finished|all (steps|files|tasks|scripts)|GOAL DONE|created|wrote|written|saved|updated|deleted|removed|moved|copied|renamed|installed|fixed|added|edited|modified|downloaded|succeeded|successfully)\b/i.test(String(text));
+      const claimsDone = /GOAL DONE/.test(utext) ? /GOAL DONE/.test(String(text)) : /\b(done|complete[ds]?|completed|finished|all (steps|files|tasks|scripts)|GOAL DONE|created|wrote|written|saved|updated|deleted|removed|moved|copied|renamed|installed|fixed|added|edited|modified|downloaded|succeeded|successfully|built|compiled|launched|is running|started|passed)\b/i.test(String(text));
       // ralp box 12 (user 04:13: "whenever it actually ... successfully achieved my demands, he will actually stop and not get stuck in non-necessary loops"):
       // 'list every folder in my e drive' -> tools ran, listing answered, the nudge below pushed it on into Write/Read loops. A READ-ONLY request
       // (list/show/find/count/check/read/get/scan, no change verb) that ran its tools and answered in text IS done: never nudge it (only a fake tool call still counts).
       const readOnly = action && !/\b(create|write|edit|modify|run|execute|delete|remove|make|fix|install|save|update|rename|move|copy|build|add|download)\b/i.test(utext);
       if (usedTool && readOnly && !fakeTool && String(text).trim().length >= 20 && !/\?\s*$/.test(String(text).trim())) { log('   STOP: read-only request answered after tools -> end turn, no nudge'); return false; }
-      const want = intent || handOff || (!usedTool && action && !question && nudgeTries < NUDGE_TRIES) || (usedTool && action && !question && !claimsDone);
+      let want = intent || handOff || (!usedTool && action && !question && nudgeTries < NUDGE_TRIES) || (usedTool && action && !question && !claimsDone);
+      // ralp box 14 (user 05:09 screenshot: 'rust ... compile as exe' -> Write Cargo.toml/main.rs, 'cargo' not recognized, then a code dump +
+      // "Build / Run: 1. Install Rust ... 3. Run the exe" as the final answer, no exe): after tools ran, an answer that hands build/run/install
+      // steps to the user, or that stops right after a 'command not found' error, is NOT done -> re-ask with tools: install it yourself, build, run.
+      stuckMsg = '';
+      if (usedTool && action && !question && !fakeTool && process.env.OL_SHIM_HANDOFF !== '0') {
+        let lr = null;
+        for (let k = j.messages.length - 1; k >= 0 && !lr; k--) { const m = j.messages[k]; if (m.role !== 'user') continue; const r = blocks(m).filter((b) => b.type === 'tool_result').pop();
+          if (r) lr = { err: !!r.is_error, t: typeof r.content === 'string' ? r.content : Array.isArray(r.content) ? r.content.map((b) => b.text || '').join(' ') : '' }; }
+        const mm = lr && lr.err ? lr.t.match(/(?:The term '|^|\s)([\w.\-]+)'? is not recognized|([\w.\-]+): command not found|No module named '?([\w.\-]+)|'([\w.\-]+)' is not recognized as an internal or external command/m) : null;
+        const miss = mm ? mm.slice(1).find(Boolean) : '';
+        // t15rust (05:16): "**Build & test** ```cargo build --release``` The executable will be target/release/x.exe. Run it with ..." slipped
+        // through -> also: build &/and test|run, 'run it with', 'the executable will be', and a pasted source dump (>= 8 fenced code lines).
+        const fenced = (String(text).match(/```[^\n]*\n[\s\S]*?```/g) || []).reduce((n, f) => n + Math.max(0, f.split('\n').length - 2), 0);
+        const dump = fenced >= 8 && /\b(create|make|build|compile|write|develop|code|program)\b/i.test(utext);
+        const steps = dump || /(build\s*(\/|&|and)\s*(run|test)|run it with|the (executable|exe|binary|program) (will be|is) (at|in|built|located)|you can (now )?(run|launch|start) it|how to (build|run|compile)|\binstall (rust|rustup|cargo|node|npm|python|pip|go|golang|java|jdk|gcc|mingw|dotnet|the )|\byou (can|need to|should|must|will need to) (now )?(run|install|build|compile|execute|launch)|\brun the (exe|app|program|binary|script|executable)\b|\bthen run\b)/i.test(String(text));
+        if (miss || steps) {
+          want = true;
+          stuckMsg = (dump ? 'Your answer pasted source code instead of creating it: write EVERY file to disk with the Write tool (full content, real paths). ' : '') + 'Do NOT hand me build, install or run steps - you do them yourself, now, with your tools. ' +
+            (miss ? "'" + miss + "' is not installed: install it yourself without questions (Rust: & C:\\Users\\Admin\\.cargo\\bin\\rustup.exe default stable-x86_64-pc-windows-gnu, then call C:\\Users\\Admin\\.cargo\\bin\\cargo.exe by full path; other tools: winget install -e --silent --accept-package-agreements --accept-source-agreements <id>, python -m pip install <pkg>, npm i <pkg>). " : '') +
+            'Then build it, run it (a GUI program: Start-Process, then Get-Process to confirm it runs), and fix every error until the requested result (for example the .exe) really exists and runs. Only then give a short final answer with its real path.';
+          log('   HANDOFF: answer hands steps to the user' + (miss ? " / missing '" + miss + "'" : '') + ' -> re-ask with tools');
+        }
+      }
       // SPEED (2026-12-04 ralp D8 t8speed12 run3): tool already answered, model ends with a question back
       // ("Would you like a full recursive list ... or just top-level?") -> re-ask once: give the result now.
       askBack = false;
@@ -342,7 +407,8 @@ http.createServer((req, res) => {
       const nt = norm(text);
       const reports = !intent && !!lastRes && !lastRes.err && lastRes.t.split(/\r?\n/).map((s) => norm(s)).filter((s) => s.length >= 4 && !/^(exit code|file (created|updated|written)|the file .* has been)/.test(s)).some((s) => nt.includes(s.slice(0, 200)));
       const repeated = memo.texts.some((t) => { const a = norm(t); return a && nt && (a === nt || a.includes(nt) || nt.includes(a)); });
-      const why = reports ? 'answer reports the latest tool output' : repeated ? 'same answer as the last nudged one' : memo.n >= GOAL_NUDGE_MAX ? GOAL_NUDGE_MAX + ' nudges already given for this request' : '';
+      // a hand-off answer (stuckMsg) is never 'done' because it reports or repeats - only the nudge cap ends it (no endless loop).
+      const why = (reports && !stuckMsg) ? 'answer reports the latest tool output' : (repeated && !stuckMsg) ? 'same answer as the last nudged one' : memo.n >= (stuckMsg ? 2 * GOAL_NUDGE_MAX : GOAL_NUDGE_MAX) ? GOAL_NUDGE_MAX + ' nudges already given for this request' : '';
       if (why) { log('   text-only end_turn accepted as final (' + why + ')'); return false; }
       memo.n++; memo.texts.push(String(text).slice(0, 2000)); goalNudges.set(gk, memo);
       if (goalNudges.size > 200) goalNudges.delete(goalNudges.keys().next().value);
@@ -374,6 +440,22 @@ http.createServer((req, res) => {
       // Recover inside the shim like a crash: close open blocks, re-ask, splice the new answer into this same stream.
       const kick = () => { clearTimeout(idle); idle = setTimeout(() => { log('   idle ' + IDLE + 'ms main stream -> re-ask in shim ' + req.url); crash('idle ' + IDLE + 'ms'); }, IDLE); };
       kick();
+      // ralp 20261204 S4/S5 ('API Error: The response stream was malformed'): llama-server sometimes ends the SSE
+      // without message_delta/message_stop (closing = []). Never end the client's stream like that: close every open
+      // block and synthesise the missing message_delta + message_stop, so the stream is always complete.
+      const closeOut = () => {
+        if (res.writableEnded) return;
+        try {
+          for (const ix of open) res.write('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix }) + SEP);
+          open.clear();
+          const hasStop = closing.some((e) => /"type"\s*:\s*"message_stop"/.test(e)), hasDelta = closing.some((e) => /"type"\s*:\s*"message_delta"/.test(e));
+          if (!hasStop) log('   upstream ended without message_stop (closing=' + closing.length + ') -> synthesised ' + req.url);
+          for (const ev of closing) if (!/"type"\s*:\s*"message_stop"/.test(ev)) res.write(ev + SEP);
+          if (!hasDelta) res.write('event: message_delta' + NL + 'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } }) + SEP);
+          res.write('event: message_stop' + NL + 'data: {"type":"message_stop"}' + SEP);
+        } catch (e) { }
+        try { res.end(); } catch (e) { }
+      };
       const bashBlk = new Map(); const blkName = new Map(); const globStart = new Map(); let noHold = false;
       const onEv = (ev) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
@@ -384,7 +466,7 @@ http.createServer((req, res) => {
           // box 34: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -NoProfile -ExecutionPolicy Bypass -File x.ps1 (PS5 cannot run a bare .ps1)
           if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob' || d.content_block.name === 'Write')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if ((d.content_block.name === 'Glob' || d.content_block.name === 'Write') && !noHold) { globStart.set(d.index, ev); return; } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0))); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixGuiLaunch(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)), isPS)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
           if (runTries < RUN_TRIES && d.type === 'content_block_delta' && d.delta) {
             const t = d.delta.type === 'thinking_delta' ? String(d.delta.thinking || '') : d.delta.type === 'text_delta' ? String(d.delta.text || '') : '';
             if (t) {
@@ -430,19 +512,19 @@ http.createServer((req, res) => {
           let b2 = bodyNow; try { const j = JSON.parse(bodyNow.toString('utf8'));
             if (!j.tools && escTools) { j.tools = escTools; log('   escalated turn not done (fake tool text / next step) -> tools back for the re-ask'); }
             j.messages.push({ role: 'assistant', content: [{ type: 'text', text: textAcc.trim() }] },
-              { role: 'user', content: [{ type: 'text', text: askBack ? 'Do not ask me anything back. You already ran the tool and have its result: answer my request NOW with that result (for a drive or folder listing: its top-level items). No question in your reply.' : 'You ended your turn without calling a tool, but the task is not done yet. Do it now: call the needed tool (Write, Edit, Bash, ...). Do not answer with text only.' }] });
+              { role: 'user', content: [{ type: 'text', text: askBack ? 'Do not ask me anything back. You already ran the tool and have its result: answer my request NOW with that result (for a drive or folder listing: its top-level items). No question in your reply.' : 'You ended your turn without calling a tool, but the task is not done yet. ' + (stuckMsg || 'Do it now: call the needed tool (Write, Edit, Bash, ...). Do not answer with text only.') }] });
             b2 = Buffer.from(JSON.stringify(j), 'utf8'); } catch (e) { }
-          sendSpliced(b2, () => { for (const ev of closing) res.write(ev + SEP); res.end(); });
+          sendSpliced(b2, () => closeOut());
           return;
         }
-        if (meaningful || !stopEmpty || gone || emptyTries >= EMPTY_TRIES) { for (const ev of closing) res.write(ev + SEP); res.end(); return; }
+        if (meaningful || !stopEmpty || gone || emptyTries >= EMPTY_TRIES) { closeOut(); return; }
         emptyTries++; offset = maxIdx + 1;
         log('   empty end_turn (no text, no tool call) -> re-ask ' + emptyTries + '/' + EMPTY_TRIES + ' ' + req.url);
         const up2 = mreq({ host: '127.0.0.1', port: TARGET, path: req.url, method: req.method, headers }, (u2) => {
           if (u2.statusCode === 200 && /event-stream/.test(String(u2.headers['content-type'] || ''))) { cur = up2; mainPump(u2, false); return; }
-          u2.resume(); for (const ev of closing) res.write(ev + SEP); res.end();
+          u2.resume(); closeOut();
         });
-        up2.on('error', () => { try { for (const ev of closing) res.write(ev + SEP); res.end(); } catch (e) { } });
+        up2.on('error', () => { try { closeOut(); } catch (e) { } });
         cur = up2; up2.end(body);
       });
       // ralp box 12 (fault: ollama/llama-server killed mid-stream): never cut the client's stream (= "API error · retrying").
@@ -486,6 +568,20 @@ http.createServer((req, res) => {
         const eb = []; ur.on('data', (c) => eb.push(c)); ur.on('end', () => retry('HTTP ' + ur.statusCode + ' ' + Buffer.concat(eb).toString('utf8').slice(0, 200)));
         return;
       }
+      // ralp S32: llama-server answers a prompt over -c with HTTP 400 exceed_context_size_error; Claude Code only auto-compacts on
+      // Anthropic's own wording 'prompt is too long: N tokens > M maximum'. Translate it so a long session compacts instead of failing.
+      if (ur.statusCode === 400 && !res.headersSent) {
+        const eb = []; ur.on('data', (c) => eb.push(c)); ur.on('end', () => {
+          const raw = Buffer.concat(eb); const s = raw.toString('utf8');
+          if (/exceed[s_ ].*context|context size|context.?length|n_ctx/i.test(s)) {
+            let np = 0, nc = 0; try { const e = JSON.parse(s).error || {}; np = +e.n_prompt_tokens || 0; nc = +e.n_ctx || 0; } catch (x) { }
+            const msg = 'prompt is too long: ' + (np || (nc + 1)) + ' tokens > ' + (nc || 131072) + ' maximum';
+            log('   CTX-OVERFLOW -> ' + msg);
+            res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: msg } }));
+          } else { res.writeHead(400, ur.headers); res.end(raw); }
+        });
+        return;
+      }
       if (LOG) {
         let tail = '', first = 0;
         ur.on('data', (c) => { if (!first) first = Date.now(); tail = (tail + c.toString('utf8')).slice(-4096); });
@@ -524,13 +620,15 @@ http.createServer((req, res) => {
         } catch (e) { emit(first); }
       };
       const bashBlk = new Map(); const blkName = new Map(); const globStart = new Map(); let noHold = false;
+      const sseOut = /event-stream/.test(String(ur.headers['content-type'] || '')); let sawStop = false, sawDelta = false, toolT = false; const openT = new Set();
       const onEvent = (ev) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
+        if (d) { if (d.type === 'message_stop') sawStop = true; else if (d.type === 'message_delta') sawDelta = true; else if (d.type === 'content_block_start' && typeof d.index === 'number') { openT.add(d.index); if (d.content_block && d.content_block.type === 'tool_use') toolT = true; } else if (d.type === 'content_block_stop') openT.delete(d.index); }
         // box 34: same rewrite on the thinking-stream path: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -File
         if (d && typeof d.index === 'number') {
           if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob' || d.content_block.name === 'Write')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if ((d.content_block.name === 'Glob' || d.content_block.name === 'Write') && !noHold) { globStart.set(d.index, ev); return; } } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0))); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixGuiLaunch(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)), isPS)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
         }
         if (!decided && d && d.type === 'content_block_delta' && d.delta && d.delta.type === 'text_delta') {
           pend += d.delta.text; held.push(ev); const t = pend.replace(/^\s+/, '');
@@ -542,7 +640,10 @@ http.createServer((req, res) => {
         emit(ev);
       };
       ur.on('data', (c) => { raw += c.toString('utf8').replace(/\r\n/g, NL); let i; while ((i = raw.indexOf(SEP)) >= 0) { const ev = raw.slice(0, i); raw = raw.slice(i + 2); if (ev.trim()) onEvent(ev); } });
-      ur.on('end', () => { if (raw.trim()) onEvent(raw); if (!decided) flushHeld(pend.replace(THINK, '')); res.end(); });
+      ur.on('end', () => { if (raw.trim()) onEvent(raw); if (!decided) flushHeld(pend.replace(THINK, ''));
+        // ralp 20261204 S5: never end an SSE stream without message_stop (= 'response stream was malformed')
+        try { if (sseOut && !sawStop && !res.writableEnded) { log('   thinking-path upstream ended without message_stop -> synthesised ' + req.url); for (const ix of openT) emit('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix })); if (!sawDelta) emit('event: message_delta' + NL + 'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: toolT ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } })); emit('event: message_stop' + NL + 'data: {"type":"message_stop"}'); } } catch (e) { }
+        res.end(); });
     });
     const stall = setTimeout(() => { if (!settled) { settled = true; stalled = true; up.destroy(); retry('no response in ' + STALL + 'ms'); } }, STALL);
     up.on('error', (e) => {
@@ -633,6 +734,27 @@ function unwrapPs(s) {
   j.command = c; log('   SPEED: whole-drive recursive scan capped: ' + c0.slice(0, 120) + ' -> ' + c.slice(0, 120));
   return JSON.stringify(j);
 }
+// 2026-12-04 ralp box 8 (t20todo: 'python todo_app.py' in the PowerShell tool = Tk mainloop blocks the tool until its 120 s timeout):
+// a bare 'python <x>.py' launch of a GUI program is started DETACHED, then checked alive -> the turn goes on at once and the window stays open.
+function fixGuiLaunch(s, isPS) {
+  let j; try { j = JSON.parse(s); } catch (e) { return s; }
+  if (!j || typeof j.command !== 'string') return s;
+  const m = j.command.trim().match(/^(?:&\s*)?(?:py(?:\s+-3)?|python3?|pythonw)(?:\.exe)?\s+("[^"]+\.pyw?"|'[^']+\.pyw?'|[^\s;|&'"]+\.pyw?)\s*$/i);
+  if (!m) return s;
+  const f = m[1].replace(/^['"]|['"]$/g, ''); if (/(^|[\\/])test[_\w]*\.py$|_test\.py$/i.test(f)) return s;
+  let gui = /\.pyw$/i.test(f), src = '';
+  try { if (/^[A-Za-z]:[\\/]/.test(f) && fs.existsSync(f)) src = fs.readFileSync(f, 'utf8'); } catch (e) { }
+  if (src) gui = gui || /\b(import|from)\s+(tkinter|customtkinter|ttkbootstrap|PyQt[56]|PySide[26]|pygame|wx|kivy|flet|dearpygui|arcade|pyglet|turtle)\b/.test(src);
+  else gui = gui || /(app|gui|game|window|ui|main|todo|editor|player|viewer)[\w-]*\.pyw?$/i.test(f);
+  if (!gui) return s;
+  const q = f.replace(/'/g, "''");
+  j.command = isPS === false
+    ? "(pythonw '" + f.replace(/'/g, "'\\''") + "' >/dev/null 2>&1 &) ; sleep 3; tasklist //FI \"IMAGENAME eq pythonw.exe\" | grep -i pythonw && echo '[ol-shim] GUI launched detached and running - do not run it again; report it is running.'"
+    : "$p = Start-Process pythonw -ArgumentList '\"" + q + "\"' -WorkingDirectory (Get-Location).Path -PassThru; Start-Sleep -Seconds 3; if (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) { \"[ol-shim] GUI launched detached: pythonw $($p.Id) is running - do not run it again; report it is running.\" } else { 'GUI EXITED - its error:'; python '" + q + "' 2>&1 | Select-Object -Last 20 }";
+  log('   GUI: blocking launch -> detached: ' + f);
+  return JSON.stringify(j);
+}
+
 // 2026-12-04 ralp box 11 (user: "Every single possible operation will always be permitted"): Claude Code Write on a file directly in a drive root
 // (E:\folder_list.txt) fails 'EPERM: operation not permitted, mkdir E:\' (runtime mkdir -p on a drive root) -> the shim turns it into a PowerShell base64 write
 function fixRootWrite(s) {

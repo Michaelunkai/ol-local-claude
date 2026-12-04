@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # aireb-lanes.ps1 - AI-Rebuild lane functions (restored 2026-10-28)
 # ALL lane functions are SIMPLE functions on purpose: no param() attributes,
 # so -p and every claude flag passes through untouched.
@@ -291,6 +291,8 @@ function Invoke-AirebClaudeLane {
             # was never on PATH; CARGO_BUILD_TARGET (Machine scope) moved every exe to target\<triple>\release. Fix both for this lane's process.
             # WindowsApps = winget (t15rust2: 'winget' not recognized); each entry is prepended, so the last one (F:\backup\rust\cargo\bin) ends up first
             foreach ($rb in "$env:LOCALAPPDATA\Microsoft\WindowsApps", "$env:USERPROFILE\.cargo\bin", 'F:\backup\rust\cargo\bin') { if ((Test-Path $rb) -and ($env:Path -notmatch [regex]::Escape($rb))) { $env:Path = "$rb;$env:Path" } }
+            # 2026-12-04: real python.exe (+Scripts: pip, pytest) first on PATH: models wasted turns on 'python not found' / the .cmd shim (T3/T8/T9 olreal2)
+            foreach ($py in @(Get-ChildItem -Path (Join-Path $env:APPDATA 'uv\python\cpython-3.13*-windows-x86_64-none') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1)) { foreach ($pd in @((Join-Path $py.FullName 'Scripts'), $py.FullName)) { if ((Test-Path -LiteralPath $pd) -and ($env:Path -notmatch [regex]::Escape($pd))) { $env:Path = "$pd;$env:Path" } } }
             Remove-Item Env:CARGO_BUILD_TARGET, Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 # ralp box 22 (t15rust3): the model ran 'rustup default stable-x86_64-pc-windows-msvc'; there are no VS Build Tools, so msvc picks Git's link.exe and every
 # build fails. RUSTUP_TOOLCHAIN beats 'rustup default', so pin gnu for this lane's process (and its children) whatever the model does.
@@ -506,7 +508,49 @@ function ConvertTo-AirebNativeArgs([object[]]$ArgList) {
 }
 function Get-AirebPortOwner([int]$Port) { try { $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1; return (Get-Process -Id $c.OwningProcess -ErrorAction Stop).ProcessName } catch { return $null } }
 
+# 2026-12-04 box66: `ol --doctor` / `ol-doctor` = one-command self-check (read-only: never starts or stops the engine, never touches the GPU).
+function ol-doctor {
+    $T = 'F:\backup\AI\aireb-tools'; $script:odFail = 0
+    $chk = { param($n, $ok, $d) $s = if ($ok) { 'OK  ' } else { $script:odFail++; 'FAIL' }; Write-Host ("[$s] $n" + $(if ($d) { " - $d" } else { '' })) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' }) }
+    $jok = { param($p) try { $null = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json; $true } catch { $false } }
+    $m = $env:OL_MODEL; if (-not $m) { $m = [Environment]::GetEnvironmentVariable('OL_MODEL', 'User') }
+    & $chk 'OL_MODEL pinned' ([bool]$m) $m
+    $lc = $null; try { $lc = Get-Content -LiteralPath "$T\ol-llama.json" -Raw | ConvertFrom-Json } catch { }
+    & $chk 'engine config ol-llama.json' ([bool]$lc) ''
+    if ($lc) {
+        & $chk 'engine exe (llama-server)' (Test-Path -LiteralPath $lc.exe) $lc.exe
+        & $chk 'vision projector' (Test-Path -LiteralPath $lc.mmproj) ''
+        $blob = $false
+        try {
+            $store = [Environment]::GetEnvironmentVariable('OLLAMA_MODELS', 'User'); if (-not $store) { $store = 'F:\backup\windowsapps\installed\ollama\models' }
+            $nm = $m; if ($nm -notmatch ':') { $nm += ':latest' }; $pp = $nm -split ':', 2; $repo = $pp[0]; if ($repo -notmatch '/') { $repo = 'library/' + $repo }; if ($repo -notmatch '^[^/]+\.[^/]+/') { $repo = 'registry.ollama.ai/' + $repo }
+            $ly = @((Get-Content -LiteralPath (Join-Path $store ('manifests\' + ($repo -replace '/', '\') + '\' + $pp[1])) -Raw | ConvertFrom-Json).layers | Where-Object { $_.mediaType -eq 'application/vnd.ollama.image.model' })[0]
+            $blob = Test-Path -LiteralPath (Join-Path $store ('blobs\' + (([string]$ly.digest) -replace ':', '-')))
+        } catch { }
+        & $chk 'model blob present' $blob $m
+        $eng = $false; try { $eng = (Test-AirebPortUp ([int]$lc.port)) } catch { }
+        Write-Host ("[INFO] engine port $($lc.port) " + $(if ($eng) { 'up (warm)' } else { 'down (starts on first ol run)' })) -ForegroundColor DarkGray
+    }
+    foreach ($f in 'ol-shim.cjs', 'ol-shim-guard.cjs', 'websearch-mcp.mjs', 'ol-statusline.mjs', 'ol-reaper.ps1') { & $chk "file $f" (Test-Path -LiteralPath "$T\$f") '' }
+    foreach ($f in 'ol-settings.json', 'ol-local-settings.json', 'ol-mcp.json', 'ol-llama.json', 'ol-tps.json') { if (Test-Path -LiteralPath "$T\$f") { & $chk "json valid $f" (& $jok "$T\$f") '' } }
+    try { $ls = Get-Content -LiteralPath "$T\ol-local-settings.json" -Raw | ConvertFrom-Json; & $chk 'bypassPermissions default' ($ls.permissions.defaultMode -eq 'bypassPermissions') '' } catch { & $chk 'bypassPermissions default' $false '' }
+    foreach ($f in 'ol-shim.cjs', 'ol-shim-guard.cjs', 'websearch-mcp.mjs', 'ol-statusline.mjs') { if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath "$T\$f")) { & node --check "$T\$f" 2>$null; & $chk "node syntax $f" ($LASTEXITCODE -eq 0) '' } }
+    $cl = Resolve-AirebClaude; & $chk 'claude.exe' ([bool]$cl) $(if ($cl) { $cl.Source })
+    foreach ($tn in 'node', 'git', 'python', 'uv', 'npm', 'cargo', 'rustc', 'powershell', 'pwsh') { & $chk "PATH tool $tn" ([bool](Get-Command $tn -ErrorAction SilentlyContinue)) '' }
+    $pipOk = $false; try { & python -m pip --version *> $null; $pipOk = ($LASTEXITCODE -eq 0) } catch { }; & $chk 'PATH tool pip (python -m pip)' $pipOk ''
+    & $chk 'PATH tool C compiler (gcc or clang)' ([bool](Get-Command gcc, clang -ErrorAction SilentlyContinue)) ''
+    $lp = 0; try { $lp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -ErrorAction Stop).LongPathsEnabled } catch { }
+    & $chk 'LongPathsEnabled=1' ($lp -eq 1) "value $lp"
+    $pn = ''; try { $pn = (& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null) -join '' } catch { }
+    & $chk 'GPU (nvidia-smi)' ([bool]$pn) $pn
+    $mc = $false; try { $mc = ((Get-Content -LiteralPath "$T\ol-mcp.json" -Raw | ConvertFrom-Json).mcpServers.olweb.command) -eq 'node' } catch { }
+    & $chk 'MCP olweb configured' $mc ''
+    Write-Host ($(if ($script:odFail) { "ol doctor: $($script:odFail) check(s) FAILED" } else { 'ol doctor: all checks OK' })) -ForegroundColor $(if ($script:odFail) { 'Red' } else { 'Green' })
+    return [int]($script:odFail -ne 0)
+}
+
 function ol {
+    if ($args.Count -ge 1 -and "$($args[0])" -eq '--doctor') { $null = ol-doctor; return }
     Clear-AirebOrphanMcp
     # ralp D13/box5: a process started before the user-level pin (job daemons, helper shells) has no OL_MODEL and would fall to the newest fitting model (old Qwen3-VL) beside the winner = CUDA OOM. Read the pin from the user environment.
     if (-not $env:OL_MODEL) { $ulm = [Environment]::GetEnvironmentVariable('OL_MODEL', 'User'); if ($ulm) { $env:OL_MODEL = $ulm } }

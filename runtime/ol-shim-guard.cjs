@@ -19,7 +19,16 @@ const LOG = process.env.OL_GUARD_LOG || 'F:/backup/AI/aireb-tools/ol-shim-guard.
 const SHIM = process.env.OL_FRONT_SHIM || path.join(__dirname, 'ol-shim.cjs');
 const REPLAYS = +(process.env.OL_FRONT_REPLAYS || 8);
 const NL = '\n', SEP = '\n\n';
-const log = (s) => { try { fs.appendFileSync(LOG, new Date().toISOString() + ' ' + s + '\n'); } catch (e) { } };
+// box 74: logs never hold secrets. Redact API keys/tokens before any write.
+const redact = (s) => String(s)
+  .replace(/sk-ant-[A-Za-z0-9_-]{8,}/g, 'sk-ant-[REDACTED]').replace(/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-[REDACTED]')
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/gi, '$1 [REDACTED]')
+  .replace(/(x-api-key|api[_-]?key|authorization|auth[_-]?token|secret|password)(["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"',}]{6,}/gi, '$1$2[REDACTED]')
+  .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, 'gh_[REDACTED]').replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, 'gh_[REDACTED]')
+  .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 'AKIA[REDACTED]').replace(/\bAIza[0-9A-Za-z_-]{30,}/g, 'AIza[REDACTED]')
+  .replace(/\b[0-9a-fA-F]{32,}\b/g, '[REDACTED-HEX]')
+  .replace(/\b(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{40,}\b/g, '[REDACTED-TOKEN]');
+const log = (s) => { try { fs.appendFileSync(LOG, redact(new Date().toISOString() + ' ' + s) + '\n'); } catch (e) { } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const sessions = () => { try { return fs.readdirSync(REG).filter((f) => /^\d+$/.test(f) && alive(+f)).length; } catch (e) { return 0; } };
 const portUp = () => new Promise((ok) => { const s = net.connect({ host: '127.0.0.1', port: INNER }); const t = setTimeout(() => { s.destroy(); ok(false); }, 400); s.on('connect', () => { clearTimeout(t); s.destroy(); ok(true); }); s.on('error', () => { clearTimeout(t); ok(false); }); });
@@ -75,7 +84,7 @@ function handle(req, res) {
     const w = (ev) => { try { res.write(ev + SEP); } catch (e) { } };
     const attempt = () => {
       if (gone) { done(); return; }
-      let ended = false, raw = '', firstSent = res.headersSent;
+      let ended = false, raw = '', firstSent = res.headersSent, pendDelta = null;
       const up = http.request({ host: '127.0.0.1', port: INNER, path: req.url, method: req.method, headers }, (ur) => {
         const isSse = /event-stream/.test(String(ur.headers['content-type'] || ''));
         if (!res.headersSent && !isSse) {        // plain JSON / other: buffer whole body, send only when complete
@@ -96,7 +105,14 @@ function handle(req, res) {
         const onEvent = (ev) => {
           const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
           if (m && d === null && m[1] !== '[DONE]') log('   WARN unparseable data frame (passed through): ' + m[1].slice(0, 200));
+          // 2026-12-04 ralp S2/S3 ('API Error: The response stream was malformed'): llama-server sends an 'error' event mid-stream
+          // (got exception: bad allocation) and then dies. Never forward it to Claude Code: treat it as a lost stream -> respawn + replay.
+          if ((d && d.type === 'error') || /^event: error$/m.test(ev)) { fail('engine error event: ' + String((d && d.error && (d.error.message || d.error.type)) || (m && m[1]) || '').slice(0, 160)); return; }
           if (d && d.type === 'message_start') { if (started) return; started = true; }
+          // ralp 20261204 S2/S3: hold message_delta until its message_stop arrives - a stream lost after message_delta is
+          // replayed, and the client must never see content blocks after a message_delta (malformed order).
+          if (d && d.type === 'message_delta') { pendDelta = reser(ev, d); return; }
+          if (d && d.type === 'message_stop' && pendDelta) { if (!res.headersSent) res.writeHead(200, sseHead); w(pendDelta); pendDelta = null; }
           if (d && typeof d.index === 'number') {   // shift block indices of a replay behind what the client has
             if (d.type === 'content_block_start') map.set(d.index, count);
             const ix = map.has(d.index) ? map.get(d.index) : d.index + count;

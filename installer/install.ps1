@@ -65,7 +65,9 @@ $LlamaBuild = Join-Path $LlamaDir 'b12962'
 $LlamaServer = Join-Path $LlamaBuild 'llama-server.exe'
 $mmproj = Join-Path $LlamaDir 'models\qwen3.6-35b-a3b-mmproj-F16.gguf'
 $laneFile = Join-Path $LaneDir 'aireb-lanes.ps1'
-$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1','ol-reaper.ps1')
+$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1','ol-reaper.ps1','ol.cmd','ol.ps1')
+$BinDir = Join-Path $env:USERPROFILE '.local\bin'
+function Get-RtDest($f) { if (@('aireb-lanes.ps1','ol-reaper.ps1') -contains $f) { Join-Path $LaneDir $f } elseif (@('ol.cmd','ol.ps1') -contains $f) { Join-Path $BinDir $f } else { Join-Path $ToolsDir $f } }
 $profilePath = $PROFILE.CurrentUserAllHosts
 # the lane may already be wired in ANY of the user's profile files (this repo's installs use AllHosts, but an
 # existing box can wire it from Microsoft.PowerShell_profile.ps1 etc.). Treat wired-anywhere as done so a re-run is a no-op.
@@ -83,7 +85,7 @@ if (-not $SkipDeps) {
 }
 if (-not (Test-Path $LlamaServer)) { [void]$missing.Add('llama.cpp build') }
 if (-not (Test-Path $mmproj))      { [void]$missing.Add('vision mmproj') }
-$runtimeMissing = @($runtimeFiles | Where-Object { $f = $_; $dest = if ($f -eq 'aireb-lanes.ps1','ol-reaper.ps1') { Join-Path $LaneDir $f } else { Join-Path $ToolsDir $f }; -not (Test-Path $dest) })
+$runtimeMissing = @($runtimeFiles | Where-Object { $f = $_; $dest = Get-RtDest $f; -not (Test-Path $dest) })
 if ($runtimeMissing.Count -gt 0) { [void]$missing.Add("runtime files ($($runtimeMissing.Count))") }
 $modelPresent = $false
 if (Have ollama) { try { if (& ollama list 2>$null | Select-String 'huihui-qwen3.6-35b-a3b') { $modelPresent = $true } } catch {} }
@@ -190,7 +192,7 @@ if ($runtimeMissing.Count -gt 0 -or $Force) {
     if ($localSrc -and (Test-Path (Join-Path $localSrc $f))) { $text = Get-Content (Join-Path $localSrc $f) -Raw }
     else { try { $text = (Invoke-WebRequest "$RAW/runtime/$f").Content } catch { Warn "could not fetch $f"; continue } }
     if ($rewrite) { $text = $text -replace [regex]::Escape('F:/backup'), $fwdRoot -replace [regex]::Escape('F:\backup'), $Root }
-    $dest = if ($f -eq 'aireb-lanes.ps1','ol-reaper.ps1') { Join-Path $LaneDir $f } else { Join-Path $ToolsDir $f }
+    $dest = Get-RtDest $f
     Set-Content -LiteralPath $dest -Value $text -NoNewline -Encoding UTF8
   }
 } else { Say 'runtime files already present - skip.' }
