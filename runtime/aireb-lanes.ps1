@@ -550,7 +550,7 @@ function ol-doctor {
 }
 
 function ol {
-    if ($args.Count -ge 1 -and "$($args[0])" -eq '--doctor') { $null = ol-doctor; return }
+    if ($args.Count -ge 1 -and "$($args[0])" -eq '--doctor') { return (ol-doctor) }
     Clear-AirebOrphanMcp
     # ralp D13/box5: a process started before the user-level pin (job daemons, helper shells) has no OL_MODEL and would fall to the newest fitting model (old Qwen3-VL) beside the winner = CUDA OOM. Read the pin from the user environment.
     if (-not $env:OL_MODEL) { $ulm = [Environment]::GetEnvironmentVariable('OL_MODEL', 'User'); if ($ulm) { $env:OL_MODEL = $ulm } }

@@ -33,6 +33,55 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { 
 const sessions = () => { try { return fs.readdirSync(REG).filter((f) => /^\d+$/.test(f) && alive(+f)).length; } catch (e) { return 0; } };
 const portUp = () => new Promise((ok) => { const s = net.connect({ host: '127.0.0.1', port: INNER }); const t = setTimeout(() => { s.destroy(); ok(false); }, 400); s.on('connect', () => { clearTimeout(t); s.destroy(); ok(true); }); s.on('error', () => { clearTimeout(t); ok(false); }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// box 40: repair broken tool-call JSON (truncated / trailing commas / unquoted keys / single quotes / bare text) -> always a valid object string
+const repairJson = (raw) => {
+  let t = String(raw == null ? '' : raw).trim();
+  if (!t) return '{}';
+  try { JSON.parse(t); return t; } catch (e) { }
+  t = t.replace(/^```(?:json)?\s*|\s*```$/g, '');
+  const i0 = t.search(/[{\[]/); if (i0 > 0) t = t.slice(i0);
+  const tryP = (x) => { try { const v = JSON.parse(x); return (v && typeof v === 'object') ? JSON.stringify(v) : null; } catch (e) { return null; } };
+  let r = tryP(t); if (r) return r;
+  // walk: track string/escape/stack, close what is open
+  let out = '', inStr = false, esc = false; const st = [];
+  for (const ch of t) {
+    out += ch;
+    if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true; else if (ch === '{' || ch === '[') st.push(ch);
+    else if (ch === '}' || ch === ']') { if (st.length && ((ch === '}') === (st[st.length - 1] === '{'))) st.pop(); else out = out.slice(0, -1); }
+  }
+  if (esc) out = out.slice(0, -1);
+  if (inStr) out += '"';
+  const close = () => st.slice().reverse().map((c) => (c === '{' ? '}' : ']')).join('');
+  const cands = [];
+  let b = out;
+  for (let k = 0; k < 6; k++) {
+    cands.push(b + close());
+    b = b.replace(/,\s*$/, '').replace(/:\s*$/, ': null').replace(/,\s*"[^"]*"\s*$/, '').replace(/\{\s*"[^"]*"\s*$/, '{');
+    cands.push(b + close());
+    b = b.replace(/,\s*$/, '');
+  }
+  for (const c of cands) { r = tryP(c.replace(/,(\s*[}\]])/g, '$1')); if (r) return r; }
+  const loose = out.replace(/'([^'\\]*)'/g, '"$1"').replace(/([{,]\s*)([A-Za-z_][\w-]*)\s*:/g, '$1"$2":').replace(/,(\s*[}\]])/g, '$1');
+  r = tryP(loose + close()); if (r) return r;
+  return '{}';
+};
+const fixToolJson = (evs) => {
+  try {
+    const dt = (e) => { const m = e.match(/^data: (.*)$/m); return m && JSON.parse(m[1]); };
+    const st = dt(evs[0]); if (!st || !st.content_block || st.content_block.type !== 'tool_use') return evs;
+    const js = evs.map(dt).filter((d) => d && d.delta && d.delta.type === 'input_json_delta').map((d) => d.delta.partial_json).join('');
+    let ok = true; try { const v = JSON.parse(js || '{}'); ok = !!v && typeof v === 'object' && !Array.isArray(v) && !!js; } catch (e) { ok = false; }
+    if (ok) return evs;
+    const fixed = repairJson(js); let o = null; try { o = JSON.parse(fixed); } catch (e) { }
+    const final = (o && typeof o === 'object' && !Array.isArray(o)) ? JSON.stringify(o) : '{}';
+    log('   tool JSON repaired (' + st.content_block.name + '): ' + String(js).slice(0, 80) + ' -> ' + final.slice(0, 80));
+    const ev = (t, d) => 'event: ' + t + NL + 'data: ' + JSON.stringify(d);
+    const fx = evs.filter((e) => { const d = dt(e); return !(d && d.delta && d.delta.type === 'input_json_delta'); });
+    fx.splice(1, 0, ev('content_block_delta', { type: 'content_block_delta', index: st.index, delta: { type: 'input_json_delta', partial_json: final } }));
+    return fx;
+  } catch (e) { return evs; }
+};
 // Bash tool runs Git Bash, which eats backslashes: rewrite Windows paths X:\a\b -> X:/a/b in a held Bash tool_use.
 const fixBashPaths = (evs) => {
   try {
@@ -118,7 +167,7 @@ function handle(req, res) {
             const ix = map.has(d.index) ? map.get(d.index) : d.index + count;
             d.index = ix; ev = reser(ev, d);   // rebuild from the parsed object -> always valid JSON, index applied
             if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use') { held = { idx: ix, events: [ev] }; return; }
-            if (held && held.idx === ix) { held.events.push(ev); if (d.type === 'content_block_stop') { if (!res.headersSent) res.writeHead(200, sseHead); for (const e of fixBashPaths(held.events)) w(e); held = null; count++; } return; }
+            if (held && held.idx === ix) { held.events.push(ev); if (d.type === 'content_block_stop') { if (!res.headersSent) res.writeHead(200, sseHead); for (const e of fixBashPaths(fixToolJson(held.events))) w(e); held = null; count++; } return; }
             if (d.type === 'content_block_start') { shown.add(ix); count++; }
             if (d.type === 'content_block_stop') shown.delete(ix);
           } else { ev = reser(ev, d); }
