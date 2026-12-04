@@ -113,3 +113,13 @@ SPEED 2 (2026-12-04): (a) WARM WINDOW - after an ol/ol2 call the local stack (ll
 SPEED 3 (2026-12-04, ralp t8speed16/17): Claude Code Glob = ripgrep walking the WHOLE tree even for pattern '*' (drive root = 20 s timeout x2, 100 s run). ol-shim.cjs now turns any drive-root Glob (path F:\ or /f or pattern F:/**) into a PowerShell top-level Get-ChildItem block (start event held, renamed Glob->PowerShell) + answer-now note. Measured after: ol2 'list everything I currently have in my F drive' 20s/13s/20s, 3/3 under 30 s.
 
 STOP + ROOT WRITE (2026-12-04, ralp boxes 11-12, user: 'Every single possible operation will always be permitted ... stop and not get stuck in non-necessary loops'): (a) Claude Code Write to a file directly on a drive root (E:\x.txt) failed 'EPERM: operation not permitted, mkdir E:\' -> ol-shim.cjs fixRootWrite turns it into a PowerShell base64 [IO.File]::WriteAllText. (b) a read-only request (list/show/find/count/check/read/get/scan) that ran its tools and answered is DONE: the shim never nudges it on (that nudge caused the extra Write/Read loop); claimsDone also accepts created/wrote/saved/updated/deleted/... so a finished write is not repeated.
+
+### 2026-12-04 (ralp 20261204-0226) - OL SPEED + MALFORMED-STREAM FIX + OL PARITY WRAPPERS
+- Malformed-stream fix: llama-server can emit an SSE `error` event mid-stream (`bad allocation`) and die, which Claude Code showed as `API Error: The response stream was malformed`. ol-shim.cjs now never forwards it: the stream counts as lost -> engine respawn + replay. `message_delta` is held until its `message_stop`, so the client never sees content blocks after a delta. ol-shim-guard.cjs re-serializes every SSE frame.
+- Logs never hold secrets: shim and guard redact API keys/tokens before any log write (box 74).
+- Repeat-failure guard: a tool that failed twice with the same error (once for "not available"-type errors) is removed for the rest of the session and the model is told to use its other tools.
+- When no `start_computer` tool is connected, the CLAUDE.md "Own screen for GUI/browser work" rule is cut from the context (it sent the local model into Skill/ToolSearch loops).
+- Speed: ol-llama.json uses `--spec-type draft-mtp,ngram-mod` (MTP heads + n-gram reuse), `-ub 1024`, `-fitt 128`.
+- ol parity with ol2/normal claude: `ol.cmd` / `ol.ps1` wrappers in `~/.local/bin` run the `ol` function from any cmd / PowerShell 5.1 / pwsh; aireb-lanes.ps1 adds an `ol` doctor and puts python on the lane PATH.
+- Installer: install.ps1 deploys ol.cmd/ol.ps1 to `~\.local\bin`; fixed lane-file destination check (`-contains`; lane files now land in AI-Rebuild).
+- Repo sync rule unchanged: verify, copy into repo runtime/, commit+push (https://github.com/Michaelunkai/ol-local-claude).
