@@ -105,3 +105,5 @@ installer/
 - **Secrets are never committed.** Your Tavily key is prompted and stored locally only; web search still works without it (Google/Brave/Bing).
 - The **20.2 GB model** is pulled from the Ollama registry (too large to host as a release asset) — this is a normal `ollama pull`, not a gap.
 - `aireb-lanes.ps1` is the reference box's full lane file; the installer wires only the `ol` path.
+
+SPEED (2026-12-04, user order 'make every aspect of it as fast as possible ... less than 30 seconds'): ol-shim.cjs fixDriveScan rewrites any whole-drive listing the model emits (Get-ChildItem/gci/dir/ls on F:\ C:\ /f /mnt/f /cygdrive/f with -Recurse or -Depth N, ls -R in any flag group, dir /s, tree, find without -maxdepth) to a TOP-LEVEL listing before it runs - a drive is millions of files and even -Depth 1 floods the context so the model re-runs it. The lane's --append-system-prompt SPEED rule says the same. Proof: ol2 -p 'list everything I currently have in my F drive.' answers with the real F:\ folders in under 30 s.

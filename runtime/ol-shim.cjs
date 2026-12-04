@@ -355,7 +355,7 @@ http.createServer((req, res) => {
       // Recover inside the shim like a crash: close open blocks, re-ask, splice the new answer into this same stream.
       const kick = () => { clearTimeout(idle); idle = setTimeout(() => { log('   idle ' + IDLE + 'ms main stream -> re-ask in shim ' + req.url); crash('idle ' + IDLE + 'ms'); }, IDLE); };
       kick();
-      const bashBlk = new Map();
+      const bashBlk = new Map(); const blkName = new Map();
       const onEv = (ev) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
         if (!d) { res.write(ev + SEP); return; }
@@ -363,9 +363,9 @@ http.createServer((req, res) => {
         if (d.type === 'message_delta' || d.type === 'message_stop') { closing.push(ev); return; }
         if (typeof d.index === 'number') {
           // box 34: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -NoProfile -ExecutionPolicy Bypass -File x.ps1 (PS5 cannot run a bare .ps1)
-          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && d.content_block.name === 'Bash') bashBlk.set(d.index, '');
+          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const fx = fixPs1Input(raw0); if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
           if (runTries < RUN_TRIES && d.type === 'content_block_delta' && d.delta) {
             const t = d.delta.type === 'thinking_delta' ? String(d.delta.thinking || '') : d.delta.type === 'text_delta' ? String(d.delta.text || '') : '';
             if (t) {
@@ -504,14 +504,14 @@ http.createServer((req, res) => {
           emit(lines.join(NL));
         } catch (e) { emit(first); }
       };
-      const bashBlk = new Map();
+      const bashBlk = new Map(); const blkName = new Map();
       const onEvent = (ev) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
         // box 34: same rewrite on the thinking-stream path: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -File
         if (d && typeof d.index === 'number') {
-          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && d.content_block.name === 'Bash') { bashBlk.set(d.index, ''); }
+          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const fx = fixPs1Input(raw0); if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
         }
         if (!decided && d && d.type === 'content_block_delta' && d.delta && d.delta.type === 'text_delta') {
           pend += d.delta.text; held.push(ev); const t = pend.replace(/^\s+/, '');
@@ -540,6 +540,57 @@ http.createServer((req, res) => {
   });
 }).listen(LISTEN, '127.0.0.1');
 
+// 2026-12-04 SPEED: a whole-drive recursive listing (Get-ChildItem F:\ -Recurse, dir /s F:\, ls -R /f, find /f) walks millions of
+// files (2.6M lines, minutes) for a question like "list everything in my F drive". Cap it to 2 levels so the answer comes in seconds;
+// a recursive scan of a real sub-folder (F:\study\x -Recurse) is left alone. fixPs1Input never touches a PowerShell-tool command.
+// 2026-12-04 SPEED: inside the PowerShell tool a nested `powershell.exe -NoProfile -Command '<x>'` is pointless and breaks $_ quoting
+// (\$_ -> '\.FullName is not recognized' -> retry loop). Unwrap it to plain <x>. Also Get-ChildItem on protected folders
+// ($RECYCLE.BIN, System Volume Information) ends with exit code 1 although the listing is complete -> the model retries the same
+// call again and again; -ErrorAction SilentlyContinue makes the good listing a success.
+function unwrapPs(s) {
+  let j; try { j = JSON.parse(s); } catch (e) { return s; }
+  if (j && typeof j.pattern === 'string' && typeof j.command !== 'string') {
+    // Glob '**/*' over a whole drive = millions of paths -> top level only
+    const p0 = String(j.path || ''), drv = /^(?:[A-Za-z]:[\\/]?|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/?)$/;
+    const pr = j.pattern.match(/^([A-Za-z]:[\\/]|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/)(.*)$/);
+    if ((drv.test(p0) || (pr && !p0)) && /\*\*/.test(pr ? pr[2] : j.pattern)) { const g = j.pattern; j.pattern = pr ? pr[1] + '*' : '*'; log('   SPEED: whole-drive Glob capped: ' + g + ' -> ' + j.pattern); return JSON.stringify(j); }
+    return s;
+  }
+  if (!j || typeof j.command !== 'string') return s;
+  const c0 = j.command; let c = c0;
+  let m = c.match(/^\s*(?:powershell|pwsh)(?:\.exe)?\s+(?:-(?:NoProfile|NonInteractive|NoLogo)\s+|-ExecutionPolicy\s+\w+\s+)*-Command\s+'([\s\S]*)'\s*$/i);
+  if (m) c = m[1].replace(/''/g, "'");
+  else { m = c.match(/^\s*(?:powershell|pwsh)(?:\.exe)?\s+(?:-(?:NoProfile|NonInteractive|NoLogo)\s+|-ExecutionPolicy\s+\w+\s+)*-Command\s+"([\s\S]*)"\s*$/i); if (m) c = m[1].replace(/\\\$/g, '$').replace(/\\"/g, '"'); }
+  if (/\b(Get-ChildItem|gci)\b/i.test(c) && !/-ErrorAction\b|-ea\b/i.test(c)) c = c.replace(/\b(Get-ChildItem|gci)\b/i, '$1 -ErrorAction SilentlyContinue');
+  if (c === c0) return s;
+  j.command = c; log('   SPEED: PowerShell tool command simplified: ' + c0.slice(0, 120) + ' -> ' + c.slice(0, 120));
+  return JSON.stringify(j);
+}function fixDriveScan(s) {
+  let j; try { j = JSON.parse(s); } catch (e) { return s; }
+  if (j && typeof j.pattern === 'string' && typeof j.command !== 'string') {
+    // Glob '**/*' over a whole drive = millions of paths -> top level only
+    const p0 = String(j.path || ''), drv = /^(?:[A-Za-z]:[\\/]?|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/?)$/;
+    const pr = j.pattern.match(/^([A-Za-z]:[\\/]|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/)(.*)$/);
+    if ((drv.test(p0) || (pr && !p0)) && /\*\*/.test(pr ? pr[2] : j.pattern)) { const g = j.pattern; j.pattern = pr ? pr[1] + '*' : '*'; log('   SPEED: whole-drive Glob capped: ' + g + ' -> ' + j.pattern); return JSON.stringify(j); }
+    return s;
+  }
+  if (!j || typeof j.command !== 'string') return s;
+  const c0 = j.command; let c = c0;
+  // a drive root: F:\ F:/ F: "F:\" /f /f/ /mnt/f /mnt/f/ /cygdrive/f
+  const root = String.raw`(?:['"]?[A-Za-z]:[\\/]?['"]?|['"]?(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/?['"]?)(?=[\s|;)]|$)`;
+  // PowerShell listing of a drive root -> TOP LEVEL only (no -Recurse, no -Depth): a drive is millions of files; -Depth 1 output alone floods the context and the model re-runs it
+  const psRe = new RegExp(String.raw`\b(Get-ChildItem|gci|ls|dir)\b[^|;\n]*?(?:-Path\s+|-LiteralPath\s+)?` + root, 'i');
+  if (psRe.test(c) && !/-Filter\b|-Include\b/i.test(c)) c = c.replace(/\s-Recurse\b/ig, '').replace(/\s-Depth\s+\d+/ig, '');
+  c = c.replace(new RegExp(String.raw`\bdir\s+(\/[a-z]+\s+)*\/s\b((?:\s+\/[a-z]+)*\s+)` + root, 'i'), (m) => m.replace(/\/s\b/i, ''));
+  // ls -R / ls -lR / ls -R -a <root> -> drop R from every flag group
+  c = c.replace(new RegExp(String.raw`\bls((?:\s+-[a-zA-Z]+)+)\s+` + root), (m) => m.replace(/(\s-)([a-zA-Z]+)/g, (x, d, f) => { const g = f.replace(/R/g, ''); return g ? d + g : ''; }));
+  c = c.replace(new RegExp(String.raw`\bfind\s+` + root + String.raw`(?![^|;\n]*-maxdepth)`), (m) => m + ' -maxdepth 1');
+  c = c.replace(new RegExp(String.raw`\btree\s+(\/[a-z]\s+)*` + root, 'i'), (m) => 'cmd /c dir ' + m.replace(/^tree\s+(\/[a-z]\s+)*/i, ''));
+  if (c === c0) return s;
+  c += "; echo '[ol-shim SPEED] Whole-drive recursion is blocked (a drive is millions of files). The top-level list above IS the full answer to what is on the drive: answer the user NOW with these items and run no other listing.'";
+  j.command = c; log('   SPEED: whole-drive recursive scan capped: ' + c0.slice(0, 120) + ' -> ' + c.slice(0, 120));
+  return JSON.stringify(j);
+}
 function fixPs1Input(s) { let j; try { j = JSON.parse(s); } catch (e) { return s; } if (!j || typeof j.command !== 'string') return s; const m = j.command.match(/^\s*(?:pwsh(?:\.exe)?\s+)?([^\s'"&|;<>]+\.ps1)(?=\s|$)([\s\S]*)$/i); if (m) { j.command = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + m[1] + m[2]; return JSON.stringify(j); }
   // The Bash tool runs Git Bash, which EXPANDS $var inside double quotes: `powershell -Command "... 2>$null ... $_"`
   // -> PowerShell sees `2>` / empty (parse error "Missing file specification after redirection operator"). Escape every
