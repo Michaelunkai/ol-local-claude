@@ -201,6 +201,42 @@ function Test-AirebTemplateVerified {
     } catch { return $true }
 }
 
+# --plugin-dir args that give the local lane the same plugins/skills as a normal (desktop-app, account-synced) session.
+# Everything is discovered at launch, so new synced plugins/skills appear without edits. Works on PS 5.1 and 7.
+function Get-AirebParityPluginArgs {
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $home2 = Join-Path $env:USERPROFILE '.claude'
+    # 1) account-synced plugins (ralp, ruflo-ai-team, desktop-commander, agentic-council, ...)
+    $ps = Join-Path $home2 'plugins\synced'
+    if (Test-Path -LiteralPath $ps) {
+        Get-ChildItem -LiteralPath $ps -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object {
+            Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.claude-plugin\plugin.json') } | ForEach-Object { $dirs.Add($_.FullName) }
+        }
+    }
+    # 2) inline plugin dirs (settings.json env CLAUDE_CODE_PLUGIN_DIRS; the desktop app sets the same list)
+    $pd = $env:CLAUDE_CODE_PLUGIN_DIRS
+    if (-not $pd) { try { $pd = (Get-Content -LiteralPath (Join-Path $home2 'settings.json') -Raw | ConvertFrom-Json).env.CLAUDE_CODE_PLUGIN_DIRS } catch { } }
+    if ($pd) { foreach ($d in ($pd -split ';')) { if ($d -and (Test-Path -LiteralPath $d)) { $dirs.Add($d) } } }
+    # 3) account-synced Anthropic skills -> wrapper plugin 'anthropic-skills' (junction re-pointed to the newest sync dir)
+    $ss = Join-Path $home2 'skills\synced'
+    $src = $null
+    if (Test-Path -LiteralPath $ss) { $src = Get-ChildItem -LiteralPath $ss -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+    if ($src) {
+        $wp = 'F:\backup\AI\aireb-tools\ol-parity\anthropic-skills'
+        try {
+            if (-not (Test-Path -LiteralPath (Join-Path $wp '.claude-plugin'))) { New-Item -ItemType Directory -Force -Path (Join-Path $wp '.claude-plugin') | Out-Null }
+            $pj = Join-Path $wp '.claude-plugin\plugin.json'
+            if (-not (Test-Path -LiteralPath $pj)) { [IO.File]::WriteAllText($pj, '{"name":"anthropic-skills","version":"1.0.0","description":"ol lane parity: the account-synced Anthropic skills of this machine"}') }
+            $j = Join-Path $wp 'skills'
+            $cur = $null; if (Test-Path -LiteralPath $j) { $cur = (Get-Item -LiteralPath $j -Force).Target }
+            if ("$cur" -ne $src.FullName) { if (Test-Path -LiteralPath $j) { cmd /c rmdir "$j" | Out-Null }; New-Item -ItemType Junction -Path $j -Target $src.FullName | Out-Null }
+            $dirs.Add($wp)
+        } catch { }
+    }
+    $out = @(); foreach ($d in ($dirs | Select-Object -Unique)) { $out += @('--plugin-dir', $d) }
+    return $out
+}
+
 function Invoke-AirebClaudeLane {
     # args[0]=base url  args[1]=model  args[2]=key|nokey  rest = claude args
     $baseUrl = $args[0]; $model = $args[1]; $useKey = $args[2]
@@ -280,6 +316,11 @@ function Invoke-AirebClaudeLane {
         if ($script:AIREB_DIRECT -and $env:OL_LEAN -ne '1') {
             $full = 'user,project,local'; if ($srcs -eq 'local') { $full = 'user,local' }   # in $HOME the user file would load twice
             if (-not ($rest -contains '--setting-sources')) { $rest = @('--mcp-config', 'F:/backup/AI/aireb-tools/ol-mcp.json', '--setting-sources', $full) + @($rest) }
+            # 2026-12-04 PARITY+ : the plugins and skills a normal session gets from the desktop app / claude.ai account sync
+            # (ralp, ruflo-ai-team, desktop-commander, agentic-council, the 62 anthropic-skills) and the CLAUDE_CODE_PLUGIN_DIRS
+            # inline plugins are loaded with --plugin-dir, and the PowerShell tool is on - same tools as a normal Claude session.
+            $env:CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'
+            if (-not ($rest -contains '--plugin-dir')) { $rest = @(Get-AirebParityPluginArgs) + @($rest) }
         }
         elseif ($env:OL_ALL_TOOLS -ne '1' -and -not ($rest -contains '--tools')) { $rest = @('--tools', 'Bash,Read,Write,Edit,Glob,Grep,TodoWrite', '--strict-mcp-config', '--mcp-config', 'F:/backup/AI/aireb-tools/ol-mcp.json', '--disable-slash-commands', '--setting-sources', $srcs) + @($rest) }
         # 2026-12-03: the model wrote Python against an invented API (api.btdig.com/api/v0/search -> HTTP Error 404). Steer every online lookup to the two web tools.
@@ -647,7 +688,8 @@ function ol2 {
     $keys = 'OL_MODEL', 'OL_LLAMA_JSON', 'OL_ENGINE', 'OL_LEAN', 'OL_GUARD_PORT', 'OL_LLAMA_CFG', 'OL_SHIM_INNER'
     $prev = @{}; foreach ($k in $keys) { $prev[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
     $env:OL_MODEL = 'gpt-oss:20b'; $env:OL_LLAMA_JSON = 'F:\backup\AI\aireb-tools\ol2-llama.json'; $env:OL_ENGINE = 'llama'
-    $env:OL_LEAN = '1'; $env:OL_GUARD_PORT = '21455'
+    # 2026-12-04: FULL PARITY by default (same tools, MCP, skills, / commands, plugins, agents as normal claude); OL2_LEAN=1 = old core-tools-only lane.
+    $env:OL_LEAN = '0'; if ($env:OL2_LEAN -eq '1') { $env:OL_LEAN = '1' }; $env:OL_GUARD_PORT = '21455'
     try { ol @args }
     finally { foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $prev[$k], 'Process') } }
 }

@@ -227,6 +227,7 @@ http.createServer((req, res) => {
         log(new Date().toISOString() + ' ' + req.url + ' model=' + j.model + ' max_tokens=' + j.max_tokens +
           ' thinking=' + (had ? JSON.stringify(j.thinking) : 'ABSENT->disabled') + ' stream=' + !!j.stream);
         if (process.env.OL_SHIM_DUMP && isMain) try { const ms = j.messages || []; fs.appendFileSync(process.env.OL_SHIM_DUMP, new Date().toISOString() + ' msgs=' + ms.length + ' tail=' + JSON.stringify(ms.slice(-2)).slice(-1500) + NL); } catch (x) { }
+        try { if (isMain && fs.existsSync(__dirname + '/ol-shim-dumpfull.flag')) fs.writeFileSync(__dirname + '/ol-shim-lastreq.json', JSON.stringify(j)); } catch (x) { }
         body = Buffer.from(JSON.stringify(j), 'utf8');
       } catch (e) { /* not JSON: forward as-is */ }
     }
