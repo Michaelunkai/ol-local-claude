@@ -59,6 +59,18 @@ ol
 ```
 First launch starts llama.cpp (loads the 20 GB model, ~15–30 s), then opens Claude Code on the local model.
 
+## ol2 — best non-uncensored model (gpt-oss:20b)
+```powershell
+irm https://raw.githubusercontent.com/Michaelunkai/ol-local-claude/master/installer/install-ol2.ps1 | iex
+ol2
+```
+`ol2` is the same direct lane as `ol`, pinned to **gpt-oss:20b** (OpenAI open model, MXFP4 ~13 GB). It fits a 16 GB GPU fully
+(`-fitt 128 -ub 1024` keeps every tensor on the GPU) = **~176–178 tok/s** on an RTX 5080, with strong native tool calling
+(`gpt-oss-harmony.jinja` makes llama-server parse harmony output into tool calls). `install-ol2.ps1` runs `install.ps1 -SkipModel`
+(no 20 GB uncensored pull), deploys `ol2-llama.json` + the template, and pulls gpt-oss:20b only if missing — a re-run is a no-op.
+One GPU = one model: switching between `ol` and `ol2` restarts the engine with the right model. Engine ports are picked
+automatically when the preferred one is taken, and every argument reaches claude.exe intact on Windows PowerShell 5.1.
+
 ## Files
 ```
 runtime/
@@ -66,6 +78,8 @@ runtime/
   ol-shim-guard.cjs      # front proxy on :21435: re-serialize SSE, never error-status, replay on crash
   ol-statusline.mjs      # live tok/s status line (reads ol-tps.json)
   ol-llama.json          # llama.cpp launch args (engine, context, MTP, priority, load mode)
+  ol2-llama.json         # ol2 engine args (gpt-oss:20b, full-GPU fit, harmony template)
+  gpt-oss-harmony.jinja  # gpt-oss chat template (tool calls)
   ol-local-settings.json # Claude Code settings for the lane (context window, output, status line, bypass)
   ol-settings.json       # lean-mode fallback settings
   ol-mcp.json            # registers the 'olweb' web-search MCP
@@ -75,6 +89,7 @@ runtime/
   aireb-lanes.ps1        # the `ol` function + lane helpers (dot-sourced from your profile)
 installer/
   install.ps1            # one-shot installer
+  install-ol2.ps1        # one-shot ol2 installer (base -SkipModel + gpt-oss:20b)
 ```
 
 ## What the installer handles for you

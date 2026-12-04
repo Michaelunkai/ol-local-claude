@@ -285,7 +285,8 @@ function Invoke-AirebClaudeLane {
         # 2026-12-03: the model wrote Python against an invented API (api.btdig.com/api/v0/search -> HTTP Error 404). Steer every online lookup to the two web tools.
         if (-not ($rest -contains '--append-system-prompt')) { $rest = @('--append-system-prompt', 'ONLINE ACCESS: for anything on the internet use mcp__olweb__web_search (find pages) and mcp__olweb__web_fetch (read a page; it runs a real browser, waits out Cloudflare-style checks, and falls back to archived copies); load them with ToolSearch if they are not in your tool list yet. Never write curl/Python/PowerShell HTTP scripts against guessed API endpoints or URLs - take URLs from web_search results. NEVER invent a github.com / api.github.com/repos / raw.githubusercontent.com path from a project name you half-remember: a wrong owner/repo returns HTTP 404 Not Found. First web_search the project, open the real repo URL from the results, and only then hit its API or releases. A 404/Not Found means the path is wrong - search again for the correct one, never retry the same guess. WORKING DIRECTORY: you run inside the current working directory - run pwd if unsure. Create and edit files with paths INSIDE it (a relative name like ./name or a path under the current folder). NEVER write to a drive root such as F:\ or C:\ - Windows denies it (EPERM: operation not permitted). Everything you build belongs in the folder you are currently in unless told otherwise. POWERSHELL via the Bash tool: the Bash tool is Git Bash, which EXPANDS $ inside double quotes, so powershell -Command "... 2>$null ... $_ ..." reaches PowerShell as broken text (error: Missing file specification after redirection operator). For any PowerShell: either wrap the -Command text in SINGLE quotes, or (preferred for more than a trivial line) write a .ps1 file in the current folder and run it with powershell -NoProfile -ExecutionPolicy Bypass -File ./name.ps1. RIGOR: do the entire task, not just the easy part; before you report something done, prove it with one real command; be decisive and never stop early or ask for permission - you already have full permission to read, write, run commands and finish the work.') + @($rest) }
         Write-AirebLaneLog ('lane claude model=' + $model + ' base=' + $baseUrl + ' args=' + ($rest -join ' '))
-        & $claudeCmd.Source @rest
+        $nativeArgs = ConvertTo-AirebNativeArgs $rest
+        & $claudeCmd.Source @nativeArgs
         return $LASTEXITCODE
     }
     finally { Restore-AirebEnv }
@@ -433,6 +434,28 @@ function Clear-AirebOrphanMcp {
     } catch { }
 }
 
+# 2026-12-04 PORTS: lane ports are only PREFERRED. A port held by anything that is not this lane's own live process is
+# never reused or killed - the lane takes a free port instead (stale/foreign listeners used to cross-wire ol2 sessions).
+function Test-AirebPortFree([int]$Port) { try { $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port); $l.Start(); $l.Stop(); return $true } catch { return $false } }
+function Get-AirebFreePort { $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $l.Start(); $p = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port; $l.Stop(); return $p }
+# 2026-12-04 PS5 ARGS: Windows PowerShell 5.1 (and PS7 < 7.3 / Legacy mode) does NOT escape embedded double quotes when it
+# calls a native exe, so an arg like 'powershell -Command "x 2>$null" ok' reaches claude.exe split in two - the lane's
+# --append-system-prompt broke apart and its tail ('2>$null ...') became the session's FIRST PROMPT (every lane started with
+# "2>$null"; ol2 answered "How can I help you today?" and never saw the -p task). Pre-escape with the MSVC rules only in
+# legacy mode (in PS 7.3+ Standard/Windows mode PowerShell escapes itself, pre-escaping there would double it).
+function ConvertTo-AirebNativeArgs([object[]]$ArgList) {
+    $legacy = ($PSVersionTable.PSVersion -lt [version]'7.3') -or ("$(Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue)" -eq 'Legacy')
+    if (-not $legacy) { return ,@($ArgList) }
+    return ,@($ArgList | ForEach-Object {
+        $s = [string]$_
+        if ($s -eq '') { '""'; return }   # PS5 legacy drops empty args; "" reaches the exe as an empty string
+        if ($s.IndexOf('"') -ge 0) { $s = [regex]::Replace($s, '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' }) }
+        if ($s -match '\s' -and $s -match '\\+$') { $s = [regex]::Replace($s, '(\\+)$', { param($m) $m.Groups[1].Value * 2 }) }   # PS5 wraps it in quotes: a trailing \ would escape the closing quote
+        $s
+    })
+}
+function Get-AirebPortOwner([int]$Port) { try { $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1; return (Get-Process -Id $c.OwningProcess -ErrorAction Stop).ProcessName } catch { return $null } }
+
 function ol {
     Clear-AirebOrphanMcp
     # ralp D13/box5: a process started before the user-level pin (job daemons, helper shells) has no OL_MODEL and would fall to the newest fitting model (old Qwen3-VL) beside the winner = CUDA OOM. Read the pin from the user environment.
@@ -444,7 +467,8 @@ function ol {
     $lc = $null; $lbp = $null
     if ($olEng -eq 'llama' -and $env:OL_MODEL) {
         try {
-            $lc = Get-Content -LiteralPath 'F:\backup\AI\aireb-tools\ol-llama.json' -Raw | ConvertFrom-Json
+            $olJson = $env:OL_LLAMA_JSON; if (-not $olJson) { $olJson = 'F:\backup\AI\aireb-tools\ol-llama.json' }   # ol2 lane sets OL_LLAMA_JSON=ol2-llama.json (gpt-oss, no draft-mtp/mmproj, full-GPU)
+            $lc = Get-Content -LiteralPath $olJson -Raw | ConvertFrom-Json
             $store = [Environment]::GetEnvironmentVariable('OLLAMA_MODELS', 'User'); if (-not $store) { $store = 'F:\backup\windowsapps\installed\ollama\models' }
             $nm = $env:OL_MODEL; if ($nm -notmatch ':') { $nm += ':latest' }
             $parts = $nm -split ':', 2; $repo = $parts[0]; if ($repo -notmatch '/') { $repo = 'library/' + $repo }; if ($repo -notmatch '^[^/]+\.[^/]+/') { $repo = 'registry.ollama.ai/' + $repo }
@@ -454,19 +478,36 @@ function ol {
         } catch { $lc = $null }
     }
     if ($lc) {
-        $u = 'http://127.0.0.1:' + $lc.port
-        if (-not (Test-AirebApiUp $u '/health' 2)) {
+        # ENGINE PORT: json 'port' is preferred ($env:OL_LLAMA_PORT pins one). Reuse it only when OUR llama-server there
+        # already serves this exact model; a foreign listener is left alone and a free port is taken instead.
+        $lp = if ($env:OL_LLAMA_PORT) { [int]$env:OL_LLAMA_PORT } else { [int]$lc.port }
+        $u = 'http://127.0.0.1:' + $lp
+        $owner = Get-AirebPortOwner $lp
+        $needStart = $true
+        if ($owner -eq 'llama-server' -and (Test-AirebApiUp $u '/health' 2)) {
+            try { $curModel = (Invoke-RestMethod -Uri ($u + '/v1/models') -TimeoutSec 3).data[0].id } catch { $curModel = $null }
+            if ($curModel -eq $env:OL_MODEL) { $needStart = $false }
+        }
+        if ($needStart) {
+            # ONE GPU = ONE MODEL: stop every running llama-server (another lane's model or a stale engine) and every
+            # ol guard/shim, so the new model gets the whole 16 GB and no old guard can swallow this session.
+            $oth = @(Get-Process llama-server -ErrorAction SilentlyContinue)
+            if ($oth.Count) { Write-Host ('ol: stopping the other local engine so ' + $env:OL_MODEL + ' gets the GPU...') -ForegroundColor Yellow }
+            Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'ol-shim' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            $oth | Stop-Process -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 30 -and -not (Test-AirebPortFree $lp); $i++) { Start-Sleep -Milliseconds 200 }
+            if (-not (Test-AirebPortFree $lp)) { $lp = Get-AirebFreePort; $u = 'http://127.0.0.1:' + $lp; Write-Host ('ol: preferred engine port is taken - using free port ' + $lp) -ForegroundColor DarkGray }
             # free the VRAM an Ollama-loaded model would hold (two 20 GB copies = CUDA OOM)
             try { $ou = 'http://127.0.0.1:21434'; if (Test-AirebApiUp $ou '/api/version' 2) { foreach ($mm in @((Invoke-RestMethod -Uri ($ou + '/api/ps') -TimeoutSec 3).models)) { $null = Invoke-RestMethod -Method Post -Uri ($ou + '/api/generate') -ContentType 'application/json' -Body (@{ model = $mm.name; keep_alive = 0 } | ConvertTo-Json) -TimeoutSec 30 } } } catch { }
             Start-AirebBlobPrefetch $env:OL_MODEL
-            Write-Host 'ol: starting llama.cpp server (MTP speculative decoding)...' -ForegroundColor Yellow
-            $la = @('--model', $lbp, '--alias', $env:OL_MODEL, '--port', [string]$lc.port)
+            Write-Host ('ol: starting llama.cpp server for ' + $env:OL_MODEL + '...') -ForegroundColor Yellow
+            $la = @('--model', $lbp, '--alias', $env:OL_MODEL, '--port', [string]$lp)
             if ($lc.mmproj -and (Test-Path -LiteralPath $lc.mmproj)) { $la += @('--mmproj', $lc.mmproj) }
             $la += @($lc.args)
             try { Start-Process -WindowStyle Hidden -FilePath $lc.exe -ArgumentList (($la | ForEach-Object { if ("$_" -match '\s') { '"' + $_ + '"' } else { "$_" } }) -join ' ') -RedirectStandardError 'F:\backup\AI\aireb-tools\llama-server-ol.log' -RedirectStandardOutput 'F:\backup\AI\aireb-tools\llama-server-ol.out' } catch { }
             for ($i = 0; $i -lt 240 -and -not (Test-AirebApiUp $u '/health' 2); $i++) { Start-Sleep -Milliseconds 500 }
         }
-        if (Test-AirebApiUp $u '/health' 2) { $env:OL_ENGINE = 'llama'; $env:OL_LLAMA_MODEL = $lbp; $m = $env:OL_MODEL }
+        if (Test-AirebApiUp $u '/health' 2) { $env:OL_ENGINE = 'llama'; $env:OL_LLAMA_MODEL = $lbp; $env:OL_LLAMA_CFG = $olJson; $m = $env:OL_MODEL }   # OL_LLAMA_CFG: the shim's crash-respawn must reuse THIS lane's args (ol2 = gpt-oss, no draft-mtp/mmproj)
         else { Write-Host 'ol: llama.cpp server did not start - using Ollama' -ForegroundColor Yellow; $lc = $null; $env:OL_ENGINE = 'ollama' }
     }
     if (-not $lc) {
@@ -525,9 +566,18 @@ function ol {
         $tp = ([Uri]$u).Port
         # engine switch: a leftover guard/shim aimed at the other engine's port would swallow this session -> stop it (it respawns aimed right)
         Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'ol-shim' -and $_.CommandLine -notmatch ('\b' + $tp + '"?\s*$') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList 'F:\backup\AI\aireb-tools\ol-shim-guard.cjs', '21435', "$tp"   # single-instance guard (lock :21436) watches :21435 and respawns any dead shim while an ol session lives - started on every ol, also when a leftover shim answers
-        for ($i = 0; $i -lt 20 -and -not (Test-AirebPortUp 21435); $i++) { Start-Sleep -Milliseconds 150 }
-        if (Test-AirebPortUp 21435) { $lane = 'http://127.0.0.1:21435' }
+        # GUARD PORTS: front = $env:OL_GUARD_PORT (ol2 prefers 21455) else 21435; inner shim = front+2. Reuse only our own
+        # live guard aimed at this engine; any other holder of the port -> a free port (OL_SHIM_INNER tells the guard).
+        $gp = if ($env:OL_GUARD_PORT) { [int]$env:OL_GUARD_PORT } else { 21435 }
+        $ours = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match ('ol-shim-guard\.cjs\S*\s+"?' + $gp + '"?\s+"?' + $tp + '\b') })
+        if (-not $ours.Count) {
+            if (-not (Test-AirebPortFree $gp)) { $gp = Get-AirebFreePort; Write-Host ('ol: preferred guard port is taken - using free port ' + $gp) -ForegroundColor DarkGray }
+            $inner = $gp + 2; if (-not (Test-AirebPortFree $inner)) { $inner = Get-AirebFreePort }
+            $env:OL_SHIM_INNER = [string]$inner
+            Start-Process -WindowStyle Hidden -FilePath 'node' -ArgumentList 'F:\backup\AI\aireb-tools\ol-shim-guard.cjs', "$gp", "$tp"   # single-instance guard (named-pipe lock per front port) respawns any dead shim while an ol session lives
+        }
+        for ($i = 0; $i -lt 20 -and -not (Test-AirebPortUp $gp); $i++) { Start-Sleep -Milliseconds 150 }
+        if (Test-AirebPortUp $gp) { $lane = 'http://127.0.0.1:' + $gp }
     } catch { }
     # Session registry: nothing local stays running by default. Each ol session leaves a PID
     # file; when the last one exits and no other client is connected, the model is unloaded
@@ -584,7 +634,23 @@ function olc {
 }
 
 function ol1 { Ensure-LiteLLMProxy | Out-Null; Invoke-AirebClaudeLane $script:AIREB_BRIDGE_URL 'deepseek' 'key' @args }
-function ol2 { Ensure-LiteLLMProxy | Out-Null; Invoke-AirebClaudeLane $script:AIREB_BRIDGE_URL 'mimo' 'key' @args }
+function olmimo { Ensure-LiteLLMProxy | Out-Null; Invoke-AirebClaudeLane $script:AIREB_BRIDGE_URL 'mimo' 'key' @args }   # legacy ol2 (bridge mimo pool), kept under a new name
+# ol2 (2026-12-04): the DIRECT local lane like `ol`, but on the best NON-uncensored model for this box (RTX 5080 16GB):
+# gpt-oss:20b (OpenAI open model, MXFP4 ~13GB, fits VRAM fully -> ~177-182 tok/s measured, strong native tool calling).
+# Runs through `ol` with: OL_MODEL=gpt-oss:20b, OL_LLAMA_JSON=ol2-llama.json (harmony chat template, no draft-mtp/mmproj,
+# auto-fit layers), preferred ports engine 21459 / guard 21455 (auto-switched to free ports if taken), and LEAN tools.
+# LEAN is REQUIRED: the full DIRECT lane sends ~119 deferred tools (user skills/plugins/MCP); the 20B model drowns in them and
+# replies "Acknowledged."/"0" without calling a tool (verified 2026-12-04: isolated claude -p with core tools PASSED, with the
+# 119-tool set FAILED). Lean = Bash/Read/Write/Edit/Glob/Grep/TodoWrite + olweb web search. One GPU = one model: starting ol2
+# stops a running ol engine (and vice versa). Every OL_* variable it touches is restored afterwards.
+function ol2 {
+    $keys = 'OL_MODEL', 'OL_LLAMA_JSON', 'OL_ENGINE', 'OL_LEAN', 'OL_GUARD_PORT', 'OL_LLAMA_CFG', 'OL_SHIM_INNER'
+    $prev = @{}; foreach ($k in $keys) { $prev[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
+    $env:OL_MODEL = 'gpt-oss:20b'; $env:OL_LLAMA_JSON = 'F:\backup\AI\aireb-tools\ol2-llama.json'; $env:OL_ENGINE = 'llama'
+    $env:OL_LEAN = '1'; $env:OL_GUARD_PORT = '21455'
+    try { ol @args }
+    finally { foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $prev[$k], 'Process') } }
+}
 function ol3 { Ensure-LiteLLMProxy | Out-Null; Invoke-AirebClaudeLane $script:AIREB_BRIDGE_URL 'opencode-best' 'key' @args }
 function ol4 { Ensure-LiteLLMProxy | Out-Null; Invoke-AirebClaudeLane $script:AIREB_BRIDGE_URL 'nemotron-ultra' 'key' @args }
 function olg { Ensure-LiteLLMProxy | Out-Null; Invoke-AirebClaudeLane $script:AIREB_BRIDGE_URL 'kimi-code' 'key' @args }
@@ -628,7 +694,8 @@ function claude {
     Save-AirebEnv
     try {
         foreach ($n in @('ANTHROPIC_BASE_URL','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_MODEL','ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL','ANTHROPIC_SMALL_FAST_MODEL','CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC','ENABLE_TOOL_SEARCH','CLAUDE_CODE_MAX_CONTEXT_TOKENS')) { [Environment]::SetEnvironmentVariable($n, $null, 'Process') }
-        & $claudeCmd.Source @args
+        $nativeArgs = ConvertTo-AirebNativeArgs $args
+        & $claudeCmd.Source @nativeArgs
     }
     finally { Restore-AirebEnv }
 }

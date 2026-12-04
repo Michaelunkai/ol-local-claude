@@ -65,7 +65,7 @@ $LlamaBuild = Join-Path $LlamaDir 'b12962'
 $LlamaServer = Join-Path $LlamaBuild 'llama-server.exe'
 $mmproj = Join-Path $LlamaDir 'models\qwen3.6-35b-a3b-mmproj-F16.gguf'
 $laneFile = Join-Path $LaneDir 'aireb-lanes.ps1'
-$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','aireb-lanes.ps1')
+$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1')
 $profilePath = $PROFILE.CurrentUserAllHosts
 # the lane may already be wired in ANY of the user's profile files (this repo's installs use AllHosts, but an
 # existing box can wire it from Microsoft.PowerShell_profile.ps1 etc.). Treat wired-anywhere as done so a re-run is a no-op.
