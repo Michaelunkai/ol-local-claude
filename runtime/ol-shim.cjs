@@ -315,7 +315,12 @@ http.createServer((req, res) => {
       // ralp D8 (22:33 PS5 long goal: Write a, Write b, then text-only end_turn, c/run/summary never done):
       // after tools were used, a text-only stop of an action task that does not claim completion is mid-goal -> nudge.
       // ralp box 15: a goal that names the marker "GOAL DONE" is done only on that exact phrase (no loose "completed a.ps1" stop)
-      const claimsDone = /GOAL DONE/.test(utext) ? /GOAL DONE/.test(String(text)) : /\b(done|complete[ds]?|completed|finished|all (steps|files|tasks|scripts)|GOAL DONE)\b/i.test(String(text));
+      const claimsDone = /GOAL DONE/.test(utext) ? /GOAL DONE/.test(String(text)) : /\b(done|complete[ds]?|completed|finished|all (steps|files|tasks|scripts)|GOAL DONE|created|wrote|written|saved|updated|deleted|removed|moved|copied|renamed|installed|fixed|added|edited|modified|downloaded|succeeded|successfully)\b/i.test(String(text));
+      // ralp box 12 (user 04:13: "whenever it actually ... successfully achieved my demands, he will actually stop and not get stuck in non-necessary loops"):
+      // 'list every folder in my e drive' -> tools ran, listing answered, the nudge below pushed it on into Write/Read loops. A READ-ONLY request
+      // (list/show/find/count/check/read/get/scan, no change verb) that ran its tools and answered in text IS done: never nudge it (only a fake tool call still counts).
+      const readOnly = action && !/\b(create|write|edit|modify|run|execute|delete|remove|make|fix|install|save|update|rename|move|copy|build|add|download)\b/i.test(utext);
+      if (usedTool && readOnly && !fakeTool && String(text).trim().length >= 20 && !/\?\s*$/.test(String(text).trim())) { log('   STOP: read-only request answered after tools -> end turn, no nudge'); return false; }
       const want = intent || handOff || (!usedTool && action && !question && nudgeTries < NUDGE_TRIES) || (usedTool && action && !question && !claimsDone);
       // SPEED (2026-12-04 ralp D8 t8speed12 run3): tool already answered, model ends with a question back
       // ("Would you like a full recursive list ... or just top-level?") -> re-ask once: give the result now.
@@ -377,9 +382,9 @@ http.createServer((req, res) => {
         if (d.type === 'message_delta' || d.type === 'message_stop') { closing.push(ev); return; }
         if (typeof d.index === 'number') {
           // box 34: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -NoProfile -ExecutionPolicy Bypass -File x.ps1 (PS5 cannot run a bare .ps1)
-          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if (d.content_block.name === 'Glob' && !noHold) { globStart.set(d.index, ev); return; } }
+          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob' || d.content_block.name === 'Write')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if ((d.content_block.name === 'Glob' || d.content_block.name === 'Write') && !noHold) { globStart.set(d.index, ev); return; } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"Glob"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0))); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
           if (runTries < RUN_TRIES && d.type === 'content_block_delta' && d.delta) {
             const t = d.delta.type === 'thinking_delta' ? String(d.delta.thinking || '') : d.delta.type === 'text_delta' ? String(d.delta.text || '') : '';
             if (t) {
@@ -523,9 +528,9 @@ http.createServer((req, res) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
         // box 34: same rewrite on the thinking-stream path: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -File
         if (d && typeof d.index === 'number') {
-          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if (d.content_block.name === 'Glob' && !noHold) { globStart.set(d.index, ev); return; } } }
+          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob' || d.content_block.name === 'Write')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if ((d.content_block.name === 'Glob' || d.content_block.name === 'Write') && !noHold) { globStart.set(d.index, ev); return; } } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"Glob"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0))); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
         }
         if (!decided && d && d.type === 'content_block_delta' && d.delta && d.delta.type === 'text_delta') {
           pend += d.delta.text; held.push(ev); const t = pend.replace(/^\s+/, '');
@@ -627,6 +632,19 @@ function unwrapPs(s) {
   if (c !== cm) c += "; echo '[ol-shim SPEED] Whole-drive recursion is blocked (a drive is millions of files). The top-level list above IS the full answer: answer the user NOW with these items and run no other listing.'";
   j.command = c; log('   SPEED: whole-drive recursive scan capped: ' + c0.slice(0, 120) + ' -> ' + c.slice(0, 120));
   return JSON.stringify(j);
+}
+// 2026-12-04 ralp box 11 (user: "Every single possible operation will always be permitted"): Claude Code Write on a file directly in a drive root
+// (E:\folder_list.txt) fails 'EPERM: operation not permitted, mkdir E:\' (runtime mkdir -p on a drive root) -> the shim turns it into a PowerShell base64 write
+function fixRootWrite(s) {
+  let j; try { j = JSON.parse(s); } catch (e) { return s; }
+  if (!j || typeof j.file_path !== 'string' || typeof j.content !== 'string' || typeof j.command === 'string') return s;
+  const fp = j.file_path.replace(/\//g, '\\');
+  if (!/^[A-Za-z]:\\[^\\]+$/.test(fp)) return s;
+  const b64 = Buffer.from(j.content, 'utf8').toString('base64'), n = j.content.split('\n').length;
+  const q = fp.replace(/'/g, "''");
+  const cmd = "[IO.File]::WriteAllText('" + q + "', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "'))); if (Test-Path -LiteralPath '" + q + "') { echo 'Wrote " + n + " lines to " + q + "' } else { echo 'WRITE FAILED: " + q + "' }";
+  log('   ROOT WRITE: Write ' + fp + ' -> PowerShell base64 write (' + j.content.length + ' chars)');
+  return JSON.stringify({ command: cmd, description: 'Write ' + fp });
 }
 function fixPs1Input(s) { let j; try { j = JSON.parse(s); } catch (e) { return s; } if (!j || typeof j.command !== 'string') return s; const m = j.command.match(/^\s*(?:pwsh(?:\.exe)?\s+)?([^\s'"&|;<>]+\.ps1)(?=\s|$)([\s\S]*)$/i); if (m) { j.command = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + m[1] + m[2]; return JSON.stringify(j); }
   // The Bash tool runs Git Bash, which EXPANDS $var inside double quotes: `powershell -Command "... 2>$null ... $_"`
