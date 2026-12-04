@@ -191,6 +191,12 @@ http.createServer((req, res) => {
           // ESC_N main requests in a row with the guard firing -> tools removed for this one turn = final answer forced
           dropStreak = (dropped || sameN) ? dropStreak + 1 : 0;
           const ESC_N = +(process.env.OL_SHIM_ESCALATE || 3);
+          // SPEED (2026-12-04 ralp D8: ol2 re-ran the same successful F:\ listing 3-11x = 52-74 s instead of ~15): the SAME call twice in a row
+          // that SUCCEEDED -> its result is already in context -> tools off for this turn right away (final answer forced; nudge path re-adds tools if work is left).
+          { const nsig = (m) => { const c = Array.isArray(m.content) ? m.content.filter((b) => b.type === 'tool_use') : []; return c.length ? JSON.stringify(c.map((b) => [b.name, (b.input && typeof b.input.command === 'string') ? b.input.command.replace(/[|;]/g, ' ').split(/\s+/).filter(Boolean).map((t) => t.toLowerCase()).sort().join(' ') : b.input])) : null; };   // arg order ignored: '-Force -Path F:\' == '-Path F:\ -Force'
+            const capped = lastR && !lastR.err && /\[ol-shim SPEED\]/.test(lastR.t);   // a capped drive scan already told it: answer now
+            if (capped && process.env.OL_SHIM_SAME_OK !== '0') { dropStreak = ESC_N; log('   SPEED: capped scan result in hand -> answer now'); }
+            const a2 = j.messages.filter((m) => m.role === 'assistant').slice(-2).map(nsig); if (process.env.OL_SHIM_SAME_OK !== '0' && a2.length === 2 && a2[0] && a2[0] === a2[1] && lastR && !lastR.err) { dropStreak = ESC_N; log('   SPEED: same successful tool call twice -> answer now'); } }
           if (dropStreak >= ESC_N) {
             // d8x6r run1: tools off + isMain=false -> model printed fake <tool_call> text, nudge skipped, goal ended mid-way.
             // keep isMain; remember the tools so a fake-tool / not-done answer is re-asked WITH tools (nudge path).
@@ -282,7 +288,7 @@ http.createServer((req, res) => {
     // call ended a Write task): an end_turn with text but no tool call, when the text announces
     // an action ("I'll ...", ends with ':') or the user asked for an action and no tool was used
     // yet -> splice in a re-ask with the text as the assistant turn + a "call the tool now" nudge.
-    let nudgeTries = 0;
+    let nudgeTries = 0, askBack = false;
     let crashTries = 0; const CRASH_TRIES = +(process.env.OL_SHIM_CRASH_TRIES || 4);
     const NUDGE_TRIES = +(process.env.OL_SHIM_NUDGE_TRIES || 3);
     const needsTool = (bodyX, text) => {
@@ -304,12 +310,20 @@ http.createServer((req, res) => {
       const fakeTool = /<\/?(tool_code|tool_call|function_call|invoke|function=)|"(name|tool)"\s*:\s*"(Write|Edit|Bash|Read)"|```tool/i.test(String(text));
       const intent = fakeTool || /\b(I'll|I will|let me|I'm going to|I am going to|now I|next,? I|I need to)\b/i.test(last) || /:\s*$/.test(String(text).trim());
       const question = /\?\s*$/.test(utext.trim()) || /^\s*(how|what|why|when|where|which|who|can|could|should|is|are|do|does|explain)\b/i.test(utext);
-      const action = /\b(create|write|edit|modify|run|execute|delete|remove|make|fix|install|save|update|rename|move|copy|build|add)\b/i.test(utext);
+      const action = /\b(create|write|edit|modify|run|execute|delete|remove|make|fix|install|save|update|rename|move|copy|build|add|list|show|display|find|search|count|check|read|open|get|download|scan)\b/i.test(utext);   // list/show/find... added 2026-12-04 (t8speed15 run2: 'list everything ... F drive' answered with no tool call)
+      const handOff = !usedTool && /(run (this|the following|it)|you can run|on your (machine|computer|pc)|in your (terminal|shell|powershell))/i.test(String(text)) && /```/.test(String(text));   // told the user to run a command instead of running it
       // ralp D8 (22:33 PS5 long goal: Write a, Write b, then text-only end_turn, c/run/summary never done):
       // after tools were used, a text-only stop of an action task that does not claim completion is mid-goal -> nudge.
       // ralp box 15: a goal that names the marker "GOAL DONE" is done only on that exact phrase (no loose "completed a.ps1" stop)
       const claimsDone = /GOAL DONE/.test(utext) ? /GOAL DONE/.test(String(text)) : /\b(done|complete[ds]?|completed|finished|all (steps|files|tasks|scripts)|GOAL DONE)\b/i.test(String(text));
-      const want = intent || (!usedTool && action && !question && nudgeTries < NUDGE_TRIES) || (usedTool && action && !question && !claimsDone);
+      const want = intent || handOff || (!usedTool && action && !question && nudgeTries < NUDGE_TRIES) || (usedTool && action && !question && !claimsDone);
+      // SPEED (2026-12-04 ralp D8 t8speed12 run3): tool already answered, model ends with a question back
+      // ("Would you like a full recursive list ... or just top-level?") -> re-ask once: give the result now.
+      askBack = false;
+      if (usedTool && process.env.OL_SHIM_ASKBACK !== '0' && /\?\s*$/.test(String(text).trim()) && !/\?\s*$/.test(utext.trim())) {
+        const gk0 = 'askback:' + String(utext).trim().slice(0, 400); const n0 = goalNudges.get(gk0) || 0;
+        if (n0 < 1) { goalNudges.set(gk0, n0 + 1); askBack = true; log('   SPEED: answer ends with a question back after tools ran -> re-ask: answer now'); return true; }
+      }
       if (!want) return false;
       if (fakeTool) return true;   // a tool call written as text is always re-asked
       // nudge-loop fix (2026-12-03): a final answer is not "unfinished" when it (a) reports the latest tool output,
@@ -355,7 +369,7 @@ http.createServer((req, res) => {
       // Recover inside the shim like a crash: close open blocks, re-ask, splice the new answer into this same stream.
       const kick = () => { clearTimeout(idle); idle = setTimeout(() => { log('   idle ' + IDLE + 'ms main stream -> re-ask in shim ' + req.url); crash('idle ' + IDLE + 'ms'); }, IDLE); };
       kick();
-      const bashBlk = new Map(); const blkName = new Map();
+      const bashBlk = new Map(); const blkName = new Map(); const globStart = new Map(); let noHold = false;
       const onEv = (ev) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
         if (!d) { res.write(ev + SEP); return; }
@@ -363,9 +377,9 @@ http.createServer((req, res) => {
         if (d.type === 'message_delta' || d.type === 'message_stop') { closing.push(ev); return; }
         if (typeof d.index === 'number') {
           // box 34: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -NoProfile -ExecutionPolicy Bypass -File x.ps1 (PS5 cannot run a bare .ps1)
-          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); }
+          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if (d.content_block.name === 'Glob' && !noHold) { globStart.set(d.index, ev); return; } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"Glob"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
           if (runTries < RUN_TRIES && d.type === 'content_block_delta' && d.delta) {
             const t = d.delta.type === 'thinking_delta' ? String(d.delta.thinking || '') : d.delta.type === 'text_delta' ? String(d.delta.text || '') : '';
             if (t) {
@@ -411,7 +425,7 @@ http.createServer((req, res) => {
           let b2 = bodyNow; try { const j = JSON.parse(bodyNow.toString('utf8'));
             if (!j.tools && escTools) { j.tools = escTools; log('   escalated turn not done (fake tool text / next step) -> tools back for the re-ask'); }
             j.messages.push({ role: 'assistant', content: [{ type: 'text', text: textAcc.trim() }] },
-              { role: 'user', content: [{ type: 'text', text: 'You ended your turn without calling a tool, but the task is not done yet. Do it now: call the needed tool (Write, Edit, Bash, ...). Do not answer with text only.' }] });
+              { role: 'user', content: [{ type: 'text', text: askBack ? 'Do not ask me anything back. You already ran the tool and have its result: answer my request NOW with that result (for a drive or folder listing: its top-level items). No question in your reply.' : 'You ended your turn without calling a tool, but the task is not done yet. Do it now: call the needed tool (Write, Edit, Bash, ...). Do not answer with text only.' }] });
             b2 = Buffer.from(JSON.stringify(j), 'utf8'); } catch (e) { }
           sendSpliced(b2, () => { for (const ev of closing) res.write(ev + SEP); res.end(); });
           return;
@@ -504,14 +518,14 @@ http.createServer((req, res) => {
           emit(lines.join(NL));
         } catch (e) { emit(first); }
       };
-      const bashBlk = new Map(); const blkName = new Map();
+      const bashBlk = new Map(); const blkName = new Map(); const globStart = new Map(); let noHold = false;
       const onEvent = (ev) => {
         const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
         // box 34: same rewrite on the thinking-stream path: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -File
         if (d && typeof d.index === 'number') {
-          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); } }
+          if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if (d.content_block.name === 'Glob' && !noHold) { globStart.set(d.index, ev); return; } } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"Glob"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
         }
         if (!decided && d && d.type === 'content_block_delta' && d.delta && d.delta.type === 'text_delta') {
           pend += d.delta.text; held.push(ev); const t = pend.replace(/^\s+/, '');
@@ -551,9 +565,19 @@ function unwrapPs(s) {
   let j; try { j = JSON.parse(s); } catch (e) { return s; }
   if (j && typeof j.pattern === 'string' && typeof j.command !== 'string') {
     // Glob '**/*' over a whole drive = millions of paths -> top level only
+    // harmony leak (t8speed14 run2: path 'F:\\","head_limit":2000} <|end|>...' scanned the whole drive 165 s): cut the path at the first quote / special token / brace
+    if (typeof j.path === 'string' && /["{}]|<\|/.test(j.path)) { const pc = j.path.split(/["{}]|<\|/)[0].replace(/\\+$/, '\\').trim(); log('   SPEED: Glob path cleaned: ' + JSON.stringify(j.path.slice(0, 80)) + ' -> ' + pc); j.path = pc; s = JSON.stringify(j); }
     const p0 = String(j.path || ''), drv = /^(?:[A-Za-z]:[\\/]?|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/?)$/;
     const pr = j.pattern.match(/^([A-Za-z]:[\\/]|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/)(.*)$/);
-    if ((drv.test(p0) || (pr && !p0)) && /\*\*/.test(pr ? pr[2] : j.pattern)) { const g = j.pattern; j.pattern = pr ? pr[1] + '*' : '*'; log('   SPEED: whole-drive Glob capped: ' + g + ' -> ' + j.pattern); return JSON.stringify(j); }
+    // t8speed16 run3 (100 s): Glob = ripgrep walking the WHOLE drive even for pattern '*' (rg timeout 20 s x2) -> a drive-root Glob becomes a PowerShell top-level listing (stream handler renames the tool block)
+    if (drv.test(p0) || (pr && !p0)) {
+      const root = (pr && !p0 ? pr[1] : p0).replace(/^(?:\/mnt|\/cygdrive)?\/([a-zA-Z])\/?$/, '$1:').replace(/^([A-Za-z]):?[\\/]?$/, '$1:\\');
+      const last = String(pr && !p0 ? pr[2] : j.pattern).split(/[\\/]/).pop();
+      const flt = last && !/^\*+$/.test(last) && !/[{}\[\]]/.test(last) ? " -Filter '" + last.replace(/'/g, "''") + "'" : '';
+      const cmd = "Get-ChildItem -Force -ErrorAction SilentlyContinue -LiteralPath '" + root + "'" + flt + " | Select-Object Mode,LastWriteTime,Length,Name | Format-Table -AutoSize | Out-String -Width 200; echo '[ol-shim SPEED] Whole-drive recursion is blocked (a drive is millions of files). The top-level list above IS the full answer: answer the user NOW with these items and run no other listing.'";
+      log('   SPEED: whole-drive Glob -> PowerShell top level: ' + JSON.stringify(j).slice(0, 120) + ' -> ' + cmd.slice(0, 120));
+      return JSON.stringify({ command: cmd, description: 'List top level of ' + root });
+    }
     return s;
   }
   if (!j || typeof j.command !== 'string') return s;
@@ -569,25 +593,38 @@ function unwrapPs(s) {
   let j; try { j = JSON.parse(s); } catch (e) { return s; }
   if (j && typeof j.pattern === 'string' && typeof j.command !== 'string') {
     // Glob '**/*' over a whole drive = millions of paths -> top level only
+    // harmony leak (t8speed14 run2: path 'F:\\","head_limit":2000} <|end|>...' scanned the whole drive 165 s): cut the path at the first quote / special token / brace
+    if (typeof j.path === 'string' && /["{}]|<\|/.test(j.path)) { const pc = j.path.split(/["{}]|<\|/)[0].replace(/\\+$/, '\\').trim(); log('   SPEED: Glob path cleaned: ' + JSON.stringify(j.path.slice(0, 80)) + ' -> ' + pc); j.path = pc; s = JSON.stringify(j); }
     const p0 = String(j.path || ''), drv = /^(?:[A-Za-z]:[\\/]?|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/?)$/;
     const pr = j.pattern.match(/^([A-Za-z]:[\\/]|(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/)(.*)$/);
-    if ((drv.test(p0) || (pr && !p0)) && /\*\*/.test(pr ? pr[2] : j.pattern)) { const g = j.pattern; j.pattern = pr ? pr[1] + '*' : '*'; log('   SPEED: whole-drive Glob capped: ' + g + ' -> ' + j.pattern); return JSON.stringify(j); }
+    // t8speed16 run3 (100 s): Glob = ripgrep walking the WHOLE drive even for pattern '*' (rg timeout 20 s x2) -> a drive-root Glob becomes a PowerShell top-level listing (stream handler renames the tool block)
+    if (drv.test(p0) || (pr && !p0)) {
+      const root = (pr && !p0 ? pr[1] : p0).replace(/^(?:\/mnt|\/cygdrive)?\/([a-zA-Z])\/?$/, '$1:').replace(/^([A-Za-z]):?[\\/]?$/, '$1:\\');
+      const last = String(pr && !p0 ? pr[2] : j.pattern).split(/[\\/]/).pop();
+      const flt = last && !/^\*+$/.test(last) && !/[{}\[\]]/.test(last) ? " -Filter '" + last.replace(/'/g, "''") + "'" : '';
+      const cmd = "Get-ChildItem -Force -ErrorAction SilentlyContinue -LiteralPath '" + root + "'" + flt + " | Select-Object Mode,LastWriteTime,Length,Name | Format-Table -AutoSize | Out-String -Width 200; echo '[ol-shim SPEED] Whole-drive recursion is blocked (a drive is millions of files). The top-level list above IS the full answer: answer the user NOW with these items and run no other listing.'";
+      log('   SPEED: whole-drive Glob -> PowerShell top level: ' + JSON.stringify(j).slice(0, 120) + ' -> ' + cmd.slice(0, 120));
+      return JSON.stringify({ command: cmd, description: 'List top level of ' + root });
+    }
     return s;
   }
   if (!j || typeof j.command !== 'string') return s;
   const c0 = j.command; let c = c0;
+  // Git Bash mounts drives at /f, not /mnt/f (WSL style): C:\Program Files\Git\mnt\f is a stray folder that held only 'backup' -> wrong answer (ralp D8 t8speed11 run1)
+  c = c.replace(/(^|[\s'"=(:])\/mnt\/([a-zA-Z])(?=\/|[\s'"|;)]|$)/g, '$1/$2');
+  const cm = c;   // after the /mnt fix: the SPEED note below is only for a capped scan
   // a drive root: F:\ F:/ F: "F:\" /f /f/ /mnt/f /mnt/f/ /cygdrive/f
-  const root = String.raw`(?:['"]?[A-Za-z]:[\\/]?['"]?|['"]?(?:\/mnt|\/cygdrive)?\/[a-zA-Z]\/?['"]?)(?=[\s|;)]|$)`;
+  const root = String.raw`(?:['"]?[A-Za-z]:(?:[\\/]{1,2}[^\\/\s'"|;]+)?[\\/]{0,2}['"]?|['"]?(?:\/mnt|\/cygdrive)?\/[a-zA-Z](?:\/[^\/\s'"|;]+)?\/?['"]?)(?=[\s|;)]|$)`;   // a drive root OR one of its first-level folders (F:\backup = hundreds of thousands of files too: 237 s measured)
   // PowerShell listing of a drive root -> TOP LEVEL only (no -Recurse, no -Depth): a drive is millions of files; -Depth 1 output alone floods the context and the model re-runs it
   const psRe = new RegExp(String.raw`\b(Get-ChildItem|gci|ls|dir)\b[^|;\n]*?(?:-Path\s+|-LiteralPath\s+)?` + root, 'i');
   if (psRe.test(c) && !/-Filter\b|-Include\b/i.test(c)) c = c.replace(/\s-Recurse\b/ig, '').replace(/\s-Depth\s+\d+/ig, '');
   c = c.replace(new RegExp(String.raw`\bdir\s+(\/[a-z]+\s+)*\/s\b((?:\s+\/[a-z]+)*\s+)` + root, 'i'), (m) => m.replace(/\/s\b/i, ''));
   // ls -R / ls -lR / ls -R -a <root> -> drop R from every flag group
   c = c.replace(new RegExp(String.raw`\bls((?:\s+-[a-zA-Z]+)+)\s+` + root), (m) => m.replace(/(\s-)([a-zA-Z]+)/g, (x, d, f) => { const g = f.replace(/R/g, ''); return g ? d + g : ''; }));
-  c = c.replace(new RegExp(String.raw`\bfind\s+` + root + String.raw`(?![^|;\n]*-maxdepth)`), (m) => m + ' -maxdepth 1');
+  c = c.replace(new RegExp(String.raw`\bfind\s+` + root + String.raw`(?![^|;\n]*-(?:maxdepth|i?name|i?path|regex))`), (m) => m + ' -maxdepth 1');
   c = c.replace(new RegExp(String.raw`\btree\s+(\/[a-z]\s+)*` + root, 'i'), (m) => 'cmd /c dir ' + m.replace(/^tree\s+(\/[a-z]\s+)*/i, ''));
   if (c === c0) return s;
-  c += "; echo '[ol-shim SPEED] Whole-drive recursion is blocked (a drive is millions of files). The top-level list above IS the full answer to what is on the drive: answer the user NOW with these items and run no other listing.'";
+  if (c !== cm) c += "; echo '[ol-shim SPEED] Whole-drive recursion is blocked (a drive is millions of files). The top-level list above IS the full answer: answer the user NOW with these items and run no other listing.'";
   j.command = c; log('   SPEED: whole-drive recursive scan capped: ' + c0.slice(0, 120) + ' -> ' + c.slice(0, 120));
   return JSON.stringify(j);
 }
