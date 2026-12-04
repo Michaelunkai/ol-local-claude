@@ -124,3 +124,4 @@ STOP + ROOT WRITE (2026-12-04, ralp boxes 11-12, user: 'Every single possible op
 - Installer: install.ps1 deploys ol.cmd/ol.ps1 to `~\.local\bin`; fixed lane-file destination check (`-contains`; lane files now land in AI-Rebuild).
 - Repo sync rule unchanged: verify, copy into repo runtime/, commit+push (https://github.com/Michaelunkai/ol-local-claude).
 - Shim stats: `ol-stats.cmd` / `ol-stats.cjs [N] [logfile]` (in aireb-tools) print per-request ttft, tok/s and token counts from the shim log; installed with the runtime files.
+- Guard JSON repair (box 40/75): ol-shim-guard.cjs repairs every held tool_use block's JSON before it reaches Claude Code, so a truncated tool call no longer yields "API Error: The response stream was malformed".
