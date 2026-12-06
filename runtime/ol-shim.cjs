@@ -142,12 +142,67 @@ const parseFakeTool = (text, bodyX, escT) => {
   return null;
 };
 
+// ralp 20261206 box 1: shrink an over-context request so it fits n_ctx. Pass 1 shortens big text/tool_result blocks of
+// all but the last 2 messages; pass 2+ drops the oldest turns (keeps messages[0], restarts at an assistant turn so
+// tool_use/tool_result pairs stay matched). Returns a new Buffer or null when nothing more can be cut.
+const trimCtx = (buf, np, nc, pass) => {
+  let j; try { j = JSON.parse(buf.toString('utf8')); } catch (e) { return null; }
+  const ms = j.messages; if (!Array.isArray(ms) || ms.length < 2) return null;
+  const total = buf.length; const tpb = np > 0 ? np / total : 0.3;                       // tokens per byte, measured on this body
+  const target = (nc > 0 ? nc : 131072) * (0.80 - 0.08 * (pass - 1)) - (+j.max_tokens > 0 ? 0 : 0);
+  const msgBytes = () => Buffer.byteLength(JSON.stringify(j.messages), 'utf8');
+  const fixed = total - msgBytes(); const est = () => (fixed + msgBytes()) * tpb;
+  const cut = (s, keep) => s.length > keep * 2 ? s.slice(0, keep) + '\n[ol-shim: ' + (s.length - keep * 2) + ' chars cut to fit the context]\n' + s.slice(-keep) : s;
+  for (const keep of [2000, 800, 300]) {
+    if (est() <= target) break;
+    for (let i = 0; i < ms.length - 2; i++) { const m = ms[i]; if (!m) continue;
+      if (typeof m.content === 'string') m.content = cut(m.content, keep * 2);
+      else if (Array.isArray(m.content)) for (const b of m.content) { if (!b) continue;
+        if (b.type === 'text' && typeof b.text === 'string') b.text = cut(b.text, keep * 2);
+        if (b.type === 'thinking') { b.thinking = ''; }
+        if (b.type === 'tool_result') { if (typeof b.content === 'string') b.content = cut(b.content, keep); else if (Array.isArray(b.content)) for (const x of b.content) if (x && x.type === 'text' && typeof x.text === 'string') x.text = cut(x.text, keep); }
+        if (b.type === 'tool_use' && b.input) { const s = JSON.stringify(b.input); if (s.length > keep * 4) for (const k of Object.keys(b.input)) if (typeof b.input[k] === 'string' && b.input[k].length > keep) b.input[k] = cut(b.input[k], Math.floor(keep / 2)); } } }
+  }
+  let dropped = 0;
+  while (est() > target && ms.length > 3) {
+    let k = 2; while (k < ms.length - 1 && ms[k].role !== 'assistant') k++;   // remove ms[1..k-1], next kept is an assistant turn
+    if (k >= ms.length - 1) break;
+    dropped += k - 1; ms.splice(1, k - 1);
+    if (ms[1] && ms[1].role !== 'assistant') break;
+  }
+  // messages[0] must be user and messages[1] assistant: if the first user message held tool_results whose tool_use is gone, turn them into text
+  const strip = (m) => { if (m && Array.isArray(m.content)) m.content = m.content.map((b) => (b && b.type === 'tool_result') ? { type: 'text', text: '[earlier tool result] ' + (typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((x) => (x && x.text) || '').join(' ') : '').slice(0, 1500) } : b); };
+  strip(ms[0]);
+  if (dropped) { const note = '[ol-shim: ' + dropped + ' older messages were removed to fit the model context. Continue the task from the latest messages.]';
+    if (typeof ms[0].content === 'string') ms[0].content += '\n\n' + note; else if (Array.isArray(ms[0].content)) ms[0].content.push({ type: 'text', text: note }); }
+  // ralp 20261206 box 6: still too big (overflow sits in the last 2 messages, the system prompt or one huge block) -> cut
+  // EVERY text/tool_result block incl. the last two messages and the system prompt, by a keep size scaled to the target.
+  if (est() > target) { const over = est() / Math.max(1, target);
+    for (const keep of [4000, 1500, 600, 200]) { if (est() <= target) break; const k2 = Math.max(100, Math.floor(keep / over));
+      for (const m of ms) { if (!m) continue;
+        if (typeof m.content === 'string') m.content = cut(m.content, k2 * 2);
+        else if (Array.isArray(m.content)) for (const b of m.content) { if (!b) continue;
+          if (b.type === 'text' && typeof b.text === 'string') b.text = cut(b.text, k2 * 2);
+          if (b.type === 'thinking') b.thinking = '';
+          if (b.type === 'tool_result') { if (typeof b.content === 'string') b.content = cut(b.content, k2); else if (Array.isArray(b.content)) for (const x of b.content) if (x && x.type === 'text' && typeof x.text === 'string') x.text = cut(x.text, k2); }
+          if (b.type === 'tool_use' && b.input) for (const kk of Object.keys(b.input)) if (typeof b.input[kk] === 'string' && b.input[kk].length > k2 * 2) b.input[kk] = cut(b.input[kk], k2); } }
+      if (typeof j.system === 'string') j.system = cut(j.system, k2 * 4);
+      else if (Array.isArray(j.system)) for (const b of j.system) if (b && typeof b.text === 'string') b.text = cut(b.text, k2 * 4);
+    }
+    if (est() > target && Array.isArray(j.tools)) for (const t of j.tools) if (t && typeof t.description === 'string' && t.description.length > 200) t.description = t.description.slice(0, 200);
+  }
+  const out = Buffer.from(JSON.stringify(j), 'utf8');
+  if (out.length >= total) return null;
+  log('   trimCtx pass ' + pass + ': ' + total + ' -> ' + out.length + ' bytes, dropped ' + dropped + ' msgs, est ' + Math.round(est()) + ' tok (target ' + Math.round(target) + ')');
+  return out;
+};
+
 http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     let body = Buffer.concat(chunks);
-    let injected = false, isMain = false, escTools = null;  // escTools: tools removed by an escalation in THIS request
+    let injected = false, isMain = false, escTools = null, isCompact = false, ctxTrims = 0;  // escTools: tools removed by an escalation in THIS request
     if (req.method === 'POST' && /\/v1\/messages/.test(req.url) && body.length) {
       try {
         const j = JSON.parse(body.toString('utf8'));
@@ -267,6 +322,14 @@ http.createServer((req, res) => {
             log('   repeat guard: same tool call x' + REP_N + ' -> move-on note ' + asst[0].slice(0, 120));
           }
         } catch (x) { }
+        // ralp 20261206 box 2: Claude Code /compact ("summarization produced empty response"): the summary request must
+        // always come back as TEXT. A thinking model can spend the whole budget thinking and return no text block ->
+        // force thinking off for the summary request and give it a real output budget.
+        try { const lm = j.messages && j.messages[j.messages.length - 1]; const lt = lm ? (typeof lm.content === 'string' ? lm.content : Array.isArray(lm.content) ? lm.content.map((x) => (x && x.text) || '').join(' ') : '') : '';
+          if (/detailed summary of the conversation|summary of the conversation so far|create a (detailed |concise )?summary|<summary>/i.test(lt)) {
+            j.thinking = { type: 'disabled' }; if (LLAMA) j.chat_template_kwargs = Object.assign({}, j.chat_template_kwargs, { enable_thinking: false });
+            if (!(j.max_tokens >= 8192)) j.max_tokens = 8192; isCompact = true; log('   COMPACT request -> thinking disabled, max_tokens ' + j.max_tokens);
+          } } catch (xc) { }
         const cap = +(process.env.OL_SHIM_MAXTOK || 16384);
         if (!(j.max_tokens > 0) || j.max_tokens > cap) j.max_tokens = cap;
         if (j.thinking && j.thinking.budget_tokens && j.thinking.budget_tokens >= j.max_tokens) j.thinking.budget_tokens = Math.floor(j.max_tokens / 2);
@@ -487,11 +550,12 @@ http.createServer((req, res) => {
         res.write(ev + SEP);
       };
       ur.on('data', (c) => { if (dead) return; kick(); raw += c.toString('utf8').replace(/\r\n/g, NL); let i; while (!dead && (i = raw.indexOf(SEP)) >= 0) { const ev = raw.slice(0, i); raw = raw.slice(i + 2); if (ev.trim()) onEv(ev); } });
-      ur.on('end', () => {
+      ur.on('end', () => { log('   DBG0 end dead=' + dead);
         if (dead) return;
         clearTimeout(idle); if (raw.trim()) onEv(raw);
         if (dead) return;
-        const stopEmpty = closing.some((ev) => /"stop_reason":"end_turn"/.test(ev));
+        log('   DBG end closing=' + JSON.stringify(closing).slice(0,200) + ' compact=' + isCompact + ' gone=' + gone);
+        const stopEmpty = closing.some((ev) => /"stop_reason":"end_turn"/.test(ev) || (isCompact && /"stop_reason":"max_tokens"/.test(ev)));   // compact: a textless max_tokens stop is also "empty" -> re-ask (thinking already disabled in body)
         // fix D (ralp d8x8 run1): the model wrote its tool call as Qwen-style text
         // (<function=Write><parameter=file_path>..</parameter></function>) -> turn it into a real tool_use block
         if (meaningful && !hasTool && stopEmpty && !gone && isMain) {
@@ -575,6 +639,9 @@ http.createServer((req, res) => {
           const raw = Buffer.concat(eb); const s = raw.toString('utf8');
           if (/exceed[s_ ].*context|context size|context.?length|n_ctx/i.test(s)) {
             let np = 0, nc = 0; try { const e = JSON.parse(s).error || {}; np = +e.n_prompt_tokens || 0; nc = +e.n_ctx || 0; } catch (x) { }
+            // ralp 20261206 box 1: never let 'Prompt is too long' kill the session - trim the request in the shim
+            // (shorten old big tool results, then drop the oldest turns) and re-ask, up to 4 times.
+            if (ctxTrims < 6 && !gone) { const nb = trimCtx(body, np, nc, ++ctxTrims); if (nb) { body = nb; headers['content-length'] = body.length; log('   CTX-OVERFLOW ' + np + '>' + nc + ' -> trimmed request to ' + body.length + ' bytes (trim ' + ctxTrims + ') ' + req.url); go(); return; } }
             const msg = 'prompt is too long: ' + (np || (nc + 1)) + ' tokens > ' + (nc || 131072) + ' maximum';
             log('   CTX-OVERFLOW -> ' + msg);
             res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: msg } }));
@@ -640,7 +707,7 @@ http.createServer((req, res) => {
         emit(ev);
       };
       ur.on('data', (c) => { raw += c.toString('utf8').replace(/\r\n/g, NL); let i; while ((i = raw.indexOf(SEP)) >= 0) { const ev = raw.slice(0, i); raw = raw.slice(i + 2); if (ev.trim()) onEvent(ev); } });
-      ur.on('end', () => { if (raw.trim()) onEvent(raw); if (!decided) flushHeld(pend.replace(THINK, ''));
+      ur.on('end', () => { log('   DBG0 end dead=' + dead); if (raw.trim()) onEvent(raw); if (!decided) flushHeld(pend.replace(THINK, ''));
         // ralp 20261204 S5: never end an SSE stream without message_stop (= 'response stream was malformed')
         try { if (sseOut && !sawStop && !res.writableEnded) { log('   thinking-path upstream ended without message_stop -> synthesised ' + req.url); for (const ix of openT) emit('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix })); if (!sawDelta) emit('event: message_delta' + NL + 'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: toolT ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } })); emit('event: message_stop' + NL + 'data: {"type":"message_stop"}'); } } catch (e) { }
         res.end(); });
