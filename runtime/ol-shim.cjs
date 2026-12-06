@@ -328,7 +328,7 @@ http.createServer((req, res) => {
         try { const lm = j.messages && j.messages[j.messages.length - 1]; const lt = lm ? (typeof lm.content === 'string' ? lm.content : Array.isArray(lm.content) ? lm.content.map((x) => (x && x.text) || '').join(' ') : '') : '';
           if (/detailed summary of the conversation|summary of the conversation so far|create a (detailed |concise )?summary|<summary>/i.test(lt)) {
             j.thinking = { type: 'disabled' }; if (LLAMA) j.chat_template_kwargs = Object.assign({}, j.chat_template_kwargs, { enable_thinking: false });
-            if (!(j.max_tokens >= 8192)) j.max_tokens = 8192; isCompact = true; log('   COMPACT request -> thinking disabled, max_tokens ' + j.max_tokens);
+            if (!(j.max_tokens >= 8192)) j.max_tokens = 8192; isCompact = true; injected = true; log('   COMPACT request -> thinking disabled, max_tokens ' + j.max_tokens);
           } } catch (xc) { }
         const cap = +(process.env.OL_SHIM_MAXTOK || 16384);
         if (!(j.max_tokens > 0) || j.max_tokens > cap) j.max_tokens = cap;
@@ -707,7 +707,7 @@ http.createServer((req, res) => {
         emit(ev);
       };
       ur.on('data', (c) => { raw += c.toString('utf8').replace(/\r\n/g, NL); let i; while ((i = raw.indexOf(SEP)) >= 0) { const ev = raw.slice(0, i); raw = raw.slice(i + 2); if (ev.trim()) onEvent(ev); } });
-      ur.on('end', () => { log('   DBG0 end dead=' + dead); if (raw.trim()) onEvent(raw); if (!decided) flushHeld(pend.replace(THINK, ''));
+      ur.on('end', () => { if (raw.trim()) onEvent(raw); if (!decided) flushHeld(pend.replace(THINK, ''));
         // ralp 20261204 S5: never end an SSE stream without message_stop (= 'response stream was malformed')
         try { if (sseOut && !sawStop && !res.writableEnded) { log('   thinking-path upstream ended without message_stop -> synthesised ' + req.url); for (const ix of openT) emit('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix })); if (!sawDelta) emit('event: message_delta' + NL + 'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: toolT ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } })); emit('event: message_stop' + NL + 'data: {"type":"message_stop"}'); } } catch (e) { }
         res.end(); });

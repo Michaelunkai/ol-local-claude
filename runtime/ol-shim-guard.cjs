@@ -128,7 +128,12 @@ function handle(req, res) {
     const headers = Object.assign({}, req.headers); headers.host = '127.0.0.1:' + INNER; headers['content-length'] = String(body.length);
     let replays = 0, sse = false, count = 0, started = false, finished = false; // count = blocks the client has seen start (indices stay contiguous)
     const shown = new Set(); // block indices (client numbering) opened and shown to the client
-    let held = null;         // { idx, events[] } of a tool_use block not yet stopped
+    // ralp s2 (s2-58 tap: 'delta for closed idx 1' = "response stream was malformed"): llama.cpp opens ALL parallel tool_use
+    // blocks before it closes the first (start1 start2 .. stop1 stop2). The old single 'held' slot let start2 overwrite start1
+    // and re-indexed the 2nd tool's delta onto the closed block 1. Now every block is queued by client index and released
+    // strictly in order: tool_use blocks whole (start+delta+stop) once stopped, other blocks live once all lower ones are out.
+    const blocks = new Map(); // client idx -> { tool, done, events[] }
+    let cur = 0;              // next client index to release (= blocks fully or partly shown so far)
     const done = () => { if (!finished) { finished = true; inflight--; } };
     const w = (ev) => { try { res.write(ev + SEP); } catch (e) { } };
     const attempt = () => {
@@ -151,6 +156,24 @@ function handle(req, res) {
         // (JSON.stringify can never emit invalid JSON), so no string rewrite - here or upstream - can corrupt a frame.
         // A data line that does not parse is logged (diagnostic) and passed through unchanged (never silently dropped).
         const reser = (ev, d) => { if (!d) return ev; const en = (ev.match(/^event: (.*)$/m) || [])[1] || d.type || 'message'; return 'event: ' + en + NL + 'data: ' + JSON.stringify(d); };
+        const base = count;   // replay: unmapped upstream indices land behind what the client already has
+        const stopEv = (ix) => 'event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix });
+        const release = (force) => {   // emit queued blocks strictly in client-index order (see 'blocks' above)
+          while (blocks.has(cur)) {
+            const b = blocks.get(cur);
+            if (!res.headersSent && (b.events.length || force)) res.writeHead(200, sseHead);
+            if (b.tool) {
+              if (!b.done && !force) return;
+              if (!b.done) { log('   tool_use block ' + cur + ' unfinished at message_stop -> closed'); b.events.push(stopEv(cur)); }
+              for (const e of fixBashPaths(fixToolJson(b.events))) w(e);
+              blocks.delete(cur); cur++; continue;
+            }
+            for (const e of b.events) w(e); b.events = []; shown.add(cur);
+            if (!b.done && force) { w(stopEv(cur)); b.done = true; }
+            if (!b.done) return;
+            shown.delete(cur); blocks.delete(cur); cur++;
+          }
+        };
         const onEvent = (ev) => {
           const m = ev.match(/^data: (.*)$/m); let d = null; try { d = m && JSON.parse(m[1]); } catch (e) { }
           if (m && d === null && m[1] !== '[DONE]') log('   WARN unparseable data frame (passed through): ' + m[1].slice(0, 200));
@@ -161,15 +184,17 @@ function handle(req, res) {
           // ralp 20261204 S2/S3: hold message_delta until its message_stop arrives - a stream lost after message_delta is
           // replayed, and the client must never see content blocks after a message_delta (malformed order).
           if (d && d.type === 'message_delta') { pendDelta = reser(ev, d); return; }
+          if (d && d.type === 'message_stop') release(true);   // every queued block out (closed) before message_delta/message_stop
           if (d && d.type === 'message_stop' && pendDelta) { if (!res.headersSent) res.writeHead(200, sseHead); w(pendDelta); pendDelta = null; }
           if (d && typeof d.index === 'number') {   // shift block indices of a replay behind what the client has
-            if (d.type === 'content_block_start') map.set(d.index, count);
-            const ix = map.has(d.index) ? map.get(d.index) : d.index + count;
+            if (d.type === 'content_block_start') { map.set(d.index, count); count++; }
+            const ix = map.has(d.index) ? map.get(d.index) : d.index + base;
             d.index = ix; ev = reser(ev, d);   // rebuild from the parsed object -> always valid JSON, index applied
-            if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use') { held = { idx: ix, events: [ev] }; return; }
-            if (held && held.idx === ix) { held.events.push(ev); if (d.type === 'content_block_stop') { if (!res.headersSent) res.writeHead(200, sseHead); for (const e of fixBashPaths(fixToolJson(held.events))) w(e); held = null; count++; } return; }
-            if (d.type === 'content_block_start') { shown.add(ix); count++; }
-            if (d.type === 'content_block_stop') shown.delete(ix);
+            if (ix < cur && !blocks.has(ix)) { log('   WARN event for already closed block ' + ix + ' dropped: ' + d.type); return; }
+            if (d.type === 'content_block_start') blocks.set(ix, { tool: !!(d.content_block && d.content_block.type === 'tool_use'), done: false, events: [] });
+            const b = blocks.get(ix); if (!b) { log('   WARN event for unknown block ' + ix + ' dropped: ' + d.type); return; }
+            b.events.push(ev); if (d.type === 'content_block_stop') b.done = true;
+            release(false); return;
           } else { ev = reser(ev, d); }
           if (!res.headersSent) res.writeHead(200, sseHead);
           w(ev);
@@ -188,11 +213,12 @@ function handle(req, res) {
       const fail = (why) => {
         if (failed || ended) return; failed = true; try { up.destroy(); } catch (e) { }
         if (gone) { done(); return; }
-        if (held) { log('   drop partial tool_use block ' + held.idx); held = null; }
+        if (blocks.size) { log('   drop ' + blocks.size + ' unreleased block(s) from ' + cur); }
         if (res.headersSent && sse) {          // close what the client already sees, continue the same message
-          for (const ix of shown) w('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix }));
+          for (const ix of shown) { w('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix })); if (ix >= cur) cur = ix + 1; }
           shown.clear();
         }
+        blocks.clear(); count = cur;   // the replay numbers its blocks right after what the client has
         if (replays >= REPLAYS) {
           log('   give up after ' + replays + ' replays ' + req.url + ' (' + why + ')');
           try { if (res.headersSent) { w('event: message_delta' + NL + 'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":0}}'); w('event: message_stop' + NL + 'data: {"type":"message_stop"}'); res.end(); }
