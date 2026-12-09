@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>__APP_NAME__</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="wrap">
+    <h1>__APP_NAME__</h1>
+    <div class="hud">
+      <div class="stat"><span>Score</span> <b id="score">0</b></div>
+      <div class="stat"><span>Lives</span> <b id="lives">3</b></div>
+      <div class="stat"><span>Level</span> <b id="level">1</b></div>
+      <div class="stat"><span>Best</span> <b id="best">0</b></div>
+    </div>
+    <div class="stage">
+      <canvas id="game" aria-label="Game field"></canvas>
+      <div id="overlay" class="overlay">
+        <p id="overlay-title" class="title">Ready?</p>
+        <p id="overlay-text">Tap or press Space to start.</p>
+      </div>
+    </div>
+    <p class="help">Arrows, A/D or drag to move. Space or tap to launch. P or Esc pauses.</p>
+  </main>
+  <script type="module" src="game.js"></script>
+</body>
+</html>

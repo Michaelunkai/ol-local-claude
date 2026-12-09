@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__APP_NAME__</title>
+  <meta name="description" content="__APP_NAME__ keeps your list in this browser. Works offline.">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    // Any uncaught error is written into #af-errors so the smoke test can fail on it.
+    window.addEventListener("error", function (e) {
+      var pre = document.getElementById("af-errors");
+      if (pre) pre.textContent += (e.message || (e.target && e.target.src) || "error") + "\n";
+    }, true);
+    window.addEventListener("unhandledrejection", function (e) {
+      var pre = document.getElementById("af-errors");
+      if (pre) pre.textContent += "promise error: " + (e.reason && e.reason.message ? e.reason.message : e.reason) + "\n";
+    });
+  </script>
+</head>
+<body>
+  <main class="app">
+    <header class="app-header">
+      <h1>__APP_NAME__</h1>
+      <button type="button" id="theme-toggle" class="ghost">Toggle theme</button>
+    </header>
+
+    <form id="add-form" class="add-form" autocomplete="off">
+      <label for="item-input">New item</label>
+      <div class="row">
+        <input id="item-input" name="item" type="text" maxlength="200" placeholder="Type an item">
+        <button type="submit" id="add-button">Add</button>
+      </div>
+      <p id="form-error" class="error" role="alert" hidden></p>
+    </form>
+
+    <p id="counter" class="counter" aria-live="polite">0 items</p>
+    <p id="empty-state" class="empty">No items yet. Type above and press Add.</p>
+    <ul id="item-list" class="items"></ul>
+
+    <footer class="app-footer">
+      <p>Saved in this browser only. Works offline.</p>
+    </footer>
+  </main>
+
+  <pre id="af-errors" hidden></pre>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

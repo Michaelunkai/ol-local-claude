@@ -1,0 +1,16 @@
+[package]
+name = "__APP_SLUG__"
+version = "0.1.0"
+edition = "2021"
+description = "__APP_NAME__ - a command-line task list (std only, no external crates)"
+
+# Logic lives in the library (src/lib.rs). The binary (src/main.rs) is thin I/O.
+[lib]
+name = "__APP_IDENT__"
+path = "src/lib.rs"
+
+[[bin]]
+name = "__APP_SLUG__"
+path = "src/main.rs"
+
+[dependencies]

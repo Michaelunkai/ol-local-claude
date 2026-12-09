@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "__APP_SLUG__"
+version = "0.1.0"
+description = "__APP_NAME__ - a command-line task list"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+__APP_SLUG__ = "__APP_IDENT__.cli:main"
+
+[tool.setuptools]
+packages = ["__APP_IDENT__"]

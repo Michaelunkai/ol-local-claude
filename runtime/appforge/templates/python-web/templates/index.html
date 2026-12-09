@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ app_title }}</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #f5f6f8; color: #1d2330; margin: 0; }
+    main { max-width: 640px; margin: 40px auto; background: #fff; padding: 28px; border-radius: 12px;
+           box-shadow: 0 2px 10px rgba(0, 0, 0, .08); }
+    h1 { margin: 0 0 6px; font-size: 28px; }
+    .sub { color: #5b6475; margin: 0 0 20px; }
+    form { display: grid; gap: 10px; margin-bottom: 8px; }
+    label { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
+    input { padding: 9px 10px; border: 1px solid #c9ced8; border-radius: 8px; font-size: 15px; }
+    button { padding: 9px 14px; border: 0; border-radius: 8px; background: #2d6cdf; color: #fff;
+             font-size: 15px; cursor: pointer; justify-self: start; }
+    button.del { background: #e5e8ef; color: #1d2330; padding: 4px 10px; font-size: 13px; margin-left: auto; }
+    #status { min-height: 20px; color: #2d6cdf; font-size: 14px; }
+    ul { list-style: none; padding: 0; margin: 12px 0 0; }
+    li { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid #e3e6ec;
+         border-radius: 8px; margin-bottom: 8px; }
+    li span.note { color: #5b6475; font-size: 14px; }
+    li.empty { color: #5b6475; border-style: dashed; justify-content: center; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>{{ app_title }}</h1>
+  <p class="sub">Add an item below. Items are saved in a local SQLite database.</p>
+
+  <form id="add-form">
+    <label for="title-input">Title
+      <input id="title-input" name="title" required maxlength="200" placeholder="e.g. Buy milk">
+    </label>
+    <label for="note-input">Note
+      <input id="note-input" name="note" maxlength="1000" placeholder="optional">
+    </label>
+    <button type="submit">Add item</button>
+  </form>
+  <p id="status" role="status"></p>
+
+  <ul id="items">
+    {% for item in items %}
+    <li data-id="{{ item.id }}"><strong>{{ item.title }}</strong>{% if item.note %} <span class="note">{{ item.note }}</span>{% endif %}<button class="del" type="button" data-id="{{ item.id }}">Remove</button></li>
+    {% else %}
+    <li class="empty">No items yet. Add the first one above.</li>
+    {% endfor %}
+  </ul>
+</main>
+
+<script>
+  const list = document.getElementById("items");
+  const form = document.getElementById("add-form");
+  const statusLine = document.getElementById("status");
+
+  function showStatus(text) { statusLine.textContent = text; }
+
+  function renderItems(items) {
+    list.replaceChildren();
+    if (items.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "empty";
+      empty.textContent = "No items yet. Add the first one above.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const item of items) {
+      const li = document.createElement("li");
+      li.dataset.id = item.id;
+      const title = document.createElement("strong");
+      title.textContent = item.title;
+      li.appendChild(title);
+      if (item.note) {
+        const note = document.createElement("span");
+        note.className = "note";
+        note.textContent = item.note;
+        li.appendChild(note);
+      }
+      const del = document.createElement("button");
+      del.className = "del";
+      del.type = "button";
+      del.dataset.id = item.id;
+      del.textContent = "Remove";
+      li.appendChild(del);
+      list.appendChild(li);
+    }
+  }
+
+  async function reload() {
+    const res = await fetch("/api/items");
+    if (!res.ok) { showStatus("Could not load items (HTTP " + res.status + ")."); return; }
+    renderItems(await res.json());
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const body = { title: data.get("title"), note: data.get("note") || "" };
+    const res = await fetch("/api/items", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 201) {
+      form.reset();
+      showStatus("Added.");
+      await reload();
+    } else {
+      showStatus("Not added: check the title (it cannot be blank).");
+    }
+  });
+
+  list.addEventListener("click", async (event) => {
+    const btn = event.target.closest("button.del");
+    if (!btn) return;
+    const res = await fetch("/api/items/" + btn.dataset.id, { method: "DELETE" });
+    showStatus(res.status === 204 ? "Removed." : "Could not remove (HTTP " + res.status + ").");
+    await reload();
+  });
+</script>
+</body>
+</html>

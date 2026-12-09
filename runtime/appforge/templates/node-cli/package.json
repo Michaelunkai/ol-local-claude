@@ -1,0 +1,18 @@
+{
+  "name": "__APP_SLUG__",
+  "version": "0.1.0",
+  "description": "__APP_NAME__ - a small command-line list manager",
+  "type": "module",
+  "bin": {
+    "__APP_SLUG__": "bin/cli.mjs"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "start": "node bin/cli.mjs"
+  },
+  "license": "MIT"
+}

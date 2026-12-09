@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__APP_NAME__</title>
+<link rel="icon" href="data:,">
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; color: #1d1d1f; }
+  h1 { font-size: 1.6rem; margin-bottom: .2rem; }
+  .muted { color: #666; }
+  form { display: flex; gap: .5rem; margin: 1rem 0; }
+  input { flex: 1; padding: .5rem; font-size: 1rem; }
+  button { padding: .5rem .9rem; font-size: 1rem; cursor: pointer; }
+  ul { list-style: none; padding: 0; }
+  li { display: flex; justify-content: space-between; align-items: center; padding: .45rem 0; border-bottom: 1px solid #ddd; }
+  .error { color: #b00020; min-height: 1.2rem; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #1c1c1e; color: #f2f2f7; }
+    .muted, .error { color: #aeaeb2; }
+    li { border-bottom-color: #3a3a3c; }
+    input { background: #2c2c2e; color: #f2f2f7; border: 1px solid #3a3a3c; }
+  }
+</style>
+</head>
+<body>
+<h1>__APP_NAME__</h1>
+<p class="muted">Items are stored by the REST API at /api/items.</p>
+<form id="add-form">
+  <input id="title" name="title" placeholder="New item title" maxlength="200" required aria-label="New item title">
+  <button type="submit">Add item</button>
+</form>
+<p id="message" class="error" role="alert"></p>
+<ul id="items"><li class="muted">Loading items...</li></ul>
+<script>
+  const list = document.getElementById('items');
+  const message = document.getElementById('message');
+  const form = document.getElementById('add-form');
+  const input = document.getElementById('title');
+
+  function showError(text) { message.textContent = text || ''; }
+
+  async function errorText(res) {
+    try { return (await res.json()).error || res.statusText; } catch (e) { return res.statusText; }
+  }
+
+  function render(items) {
+    list.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement('li');
+      empty.className = 'muted';
+      empty.textContent = 'No items yet. Add one above.';
+      list.append(empty);
+      return;
+    }
+    for (const item of items) {
+      const li = document.createElement('li');
+      const label = document.createElement('span');
+      label.textContent = item.title;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = 'Delete';
+      del.dataset.id = item.id;
+      li.append(label, del);
+      list.append(li);
+    }
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('/api/items');
+      if (!res.ok) throw new Error(await errorText(res));
+      render(await res.json());
+      showError('');
+    } catch (e) {
+      showError('Could not load items: ' + e.message);
+    }
+  }
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const title = input.value.trim();
+    if (!title) { showError('Type a title first.'); return; }
+    const res = await fetch('/api/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    if (!res.ok) { showError(await errorText(res)); return; }
+    input.value = '';
+    await load();
+  });
+
+  list.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-id]');
+    if (!btn) return;
+    const res = await fetch('/api/items/' + btn.dataset.id, { method: 'DELETE' });
+    if (res.status !== 204) { showError(await errorText(res)); return; }
+    await load();
+  });
+
+  load();
+</script>
+</body>
+</html>

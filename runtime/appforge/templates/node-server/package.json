@@ -1,0 +1,16 @@
+{
+  "name": "__APP_SLUG__",
+  "version": "0.1.0",
+  "description": "__APP_NAME__ - REST API backend (node:http, zero dependencies)",
+  "type": "module",
+  "main": "src/server.mjs",
+  "files": [
+    "src",
+    "public"
+  ],
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test"
+  },
+  "license": "MIT"
+}

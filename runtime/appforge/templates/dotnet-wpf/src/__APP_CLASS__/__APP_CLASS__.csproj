@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>__APP_CLASS__</AssemblyName>
+    <RootNamespace>__APP_CLASS__</RootNamespace>
+    <Product>__APP_NAME__</Product>
+    <SelfContained>false</SelfContained>
+  </PropertyGroup>
+
+</Project>

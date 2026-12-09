@@ -1,0 +1,4 @@
+// Root build file. Plugin versions only; module config lives in app/build.gradle.
+plugins {
+    id 'com.android.application' version '9.5.3' apply false
+}

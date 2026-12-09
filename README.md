@@ -92,6 +92,25 @@ installer/
   install-ol2.ps1        # one-shot ol2 installer (base -SkipModel + gpt-oss:20b)
 ```
 
+## App building (appforge)
+`appforge` is the app-building toolkit the `ool` lane uses to create, verify and install real apps (source:
+`runtime/appforge/`, deployed to `<root>\AI\aireb-tools\appforge`; wrappers `appforge.cmd` and `appforge` in `~\.local\bin`).
+An app is done only when it is real, verified against the user's demands, and installed if asked.
+
+- `appforge plan "<request>"` picks the kind and drafts `DEMANDS.md`
+- `appforge new <kind> "<Name>"` scaffolds a known-good project with icons
+- `appforge verify [dir]` runs toolchain, smells, build, tests, run/smoke and demand checks; ends in `VERDICT: PASS`/`FAIL`
+- `appforge install [dir]` refuses unless verify passed; installs, re-checks, rolls back on failure
+- `appforge release [dir]` makes a signed APK/AAB or a portable zip plus setup.exe
+
+Kinds: android-webview, android-compose, android-java, flutter-app, python-gui, python-qt, python-game,
+dotnet-winforms, dotnet-wpf, electron-app, java-gui, web-app, web-react, web-game, python-web, node-server,
+python-cli, node-cli, rust-cli, go-cli, cpp-cmake, java-cli, dotnet-console, ps-module.
+
+Shim gate: `runtime/ol-appgate.cjs` (deployed next to `ol-shim.cjs`) adds the APP LAW to app tasks, rewrites raw
+`adb install` / `gradlew installDebug` to the appforge verbs, and refuses a "done" claim without a VERDICT line.
+Off with `OL_SHIM_APPGATE=0`. Tests: `node --test runtime/ol-appgate.test.cjs`.
+
 ## What the installer handles for you
 - **Self-elevates** to Administrator.
 - Installs **winget** (if missing), **Node.js**, **Ollama**, **Claude Code** — skipping any already present.

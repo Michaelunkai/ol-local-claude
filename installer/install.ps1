@@ -65,7 +65,7 @@ $LlamaBuild = Join-Path $LlamaDir 'b12962'
 $LlamaServer = Join-Path $LlamaBuild 'llama-server.exe'
 $mmproj = Join-Path $LlamaDir 'models\qwen3.6-35b-a3b-mmproj-F16.gguf'
 $laneFile = Join-Path $LaneDir 'aireb-lanes.ps1'
-$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1','ol-reaper.ps1','ol.cmd','ol.ps1','ol-stats.cjs','ol-stats.cmd')
+$runtimeFiles = @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','ol-llama.json','ol-local-settings.json','ol-settings.json','ol-mcp.json','websearch-mcp.mjs','aireb-search.cjs','aireb-search-daemon.cjs','ol2-llama.json','gpt-oss-harmony.jinja','aireb-lanes.ps1','ol-reaper.ps1','ol.cmd','ol.ps1','ol-stats.cjs','ol-stats.cmd','ol-appgate.cjs')
 $BinDir = Join-Path $env:USERPROFILE '.local\bin'
 function Get-RtDest($f) { if (@('aireb-lanes.ps1','ol-reaper.ps1') -contains $f) { Join-Path $LaneDir $f } elseif (@('ol.cmd','ol.ps1') -contains $f) { Join-Path $BinDir $f } else { Join-Path $ToolsDir $f } }
 $profilePath = $PROFILE.CurrentUserAllHosts
@@ -87,6 +87,8 @@ if (-not (Test-Path $LlamaServer)) { [void]$missing.Add('llama.cpp build') }
 if (-not (Test-Path $mmproj))      { [void]$missing.Add('vision mmproj') }
 $runtimeMissing = @($runtimeFiles | Where-Object { $f = $_; $dest = Get-RtDest $f; -not (Test-Path $dest) })
 if ($runtimeMissing.Count -gt 0) { [void]$missing.Add("runtime files ($($runtimeMissing.Count))") }
+$appMissing = (-not (Test-Path (Join-Path $ToolsDir 'appforge\appforge.py'))) -or (-not (Test-Path (Join-Path $BinDir 'appforge.cmd'))) -or (-not (Test-Path (Join-Path $BinDir 'appforge')))
+if ($appMissing) { [void]$missing.Add('appforge toolkit') }
 $modelPresent = $false
 if (Have ollama) { try { if (& ollama list 2>$null | Select-String 'huihui-qwen3.6-35b-a3b') { $modelPresent = $true } } catch {} }
 if (-not $SkipModel -and -not $modelPresent) { [void]$missing.Add('model (20.2 GB)') }
@@ -197,6 +199,39 @@ if ($runtimeMissing.Count -gt 0 -or $Force) {
   }
 } else { Say 'runtime files already present - skip.' }
 
+# ---- deploy appforge toolkit + `appforge` shims (only if missing, or -Force) ----
+# Source = repo runtime\appforge (needs a clone; irm|iex has no local tree -> skipped with a warning).
+# .py/.cjs/.md get the same F:/backup -> root rewrite; other files (templates, jars) are copied byte-for-byte.
+if ($appMissing -or $Force) {
+  Say 'deploying appforge toolkit + shims...'; $changed = $true
+  $appScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $PSCommandPath -ErrorAction SilentlyContinue }
+  $appSrc = if ($appScriptDir) { Join-Path (Split-Path -Parent $appScriptDir) 'runtime\appforge' } else { $null }
+  $appDest = Join-Path $ToolsDir 'appforge'
+  if (-not $appSrc -or -not (Test-Path (Join-Path $appSrc 'appforge.py'))) { Warn 'appforge source not found (needs a clone with runtime\appforge) - toolkit not deployed.' }
+  else {
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $rwApp = ($Root -ne 'F:\backup'); $fwdApp = $Root -replace '\\','/'
+    foreach ($sf in Get-ChildItem -LiteralPath $appSrc -Recurse -File -Force) {
+      $rel = $sf.FullName.Substring($appSrc.Length).TrimStart('\')
+      if ($rel -match '(^|\\)(state|__pycache__|\.appforge|_scratch)(\\|$)' -or $sf.Name -like '*.log') { continue }
+      $out = Join-Path $appDest $rel
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
+      if (@('.py','.cjs','.md') -contains $sf.Extension) {
+        $t = [IO.File]::ReadAllText($sf.FullName)
+        if ($rwApp) { $t = $t -replace [regex]::Escape('F:/backup'), $fwdApp -replace [regex]::Escape('F:\backup'), $Root }
+        [IO.File]::WriteAllText($out, $t, $utf8)
+      } else { Copy-Item -LiteralPath $sf.FullName -Destination $out -Force }
+    }
+    Say 'appforge toolkit deployed.'
+  }
+  $appPy = ($appDest -replace '\\','/') + '/appforge.py'
+  $cmdTxt = "@echo off`r`nrem appforge-shim (ool app toolkit)`r`npython `"$appPy`" %*`r`n"
+  [IO.File]::WriteAllText((Join-Path $BinDir 'appforge.cmd'), $cmdTxt, [Text.Encoding]::ASCII)
+  $shTxt = "#!/bin/sh`n" + 'exec python "' + $appPy + '" "$@"' + "`n"
+  [IO.File]::WriteAllText((Join-Path $BinDir 'appforge'), $shTxt, $utf8)
+  Say 'appforge shims written to ~\.local\bin (appforge.cmd, appforge).'
+} else { Say 'appforge toolkit already present - skip.' }
+
 # ---- point engines at real exe locations + persist env -------------------------
 $ollamaExe = (Get-Command ollama -ErrorAction SilentlyContinue).Source; if (-not $ollamaExe) { $ollamaExe = Join-Path $OllamaDir 'ollama.exe' }
 [Environment]::SetEnvironmentVariable('OL_OLLAMA_EXE', $ollamaExe, 'User')
@@ -228,7 +263,7 @@ if (-not (Test-LaneWired)) {
 } else { Say 'profile already wires the lane - skip.' }
 
 # ---- scripts parse-check -------------------------------------------------------
-foreach ($f in @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','websearch-mcp.mjs','ol-stats.cjs')) { $p = Join-Path $ToolsDir $f; if (Test-Path $p) { & node -c $p; if ($LASTEXITCODE -ne 0) { Warn "$f failed node -c" } } }
+foreach ($f in @('ol-shim.cjs','ol-shim-guard.cjs','ol-statusline.mjs','websearch-mcp.mjs','ol-stats.cjs','ol-appgate.cjs')) { $p = Join-Path $ToolsDir $f; if (Test-Path $p) { & node -c $p; if ($LASTEXITCODE -ne 0) { Warn "$f failed node -c" } } }
 
 # ---- END-TO-END SMOKE TEST: prove the engine + model + config actually run -----
 # runs only when something was installed this run (or -Force); a no-op re-run never pays the 20 GB load.

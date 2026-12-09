@@ -1,0 +1,4 @@
+node_modules/
+.appforge/
+items.json
+*.tmp

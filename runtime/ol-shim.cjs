@@ -22,7 +22,13 @@ try { if (fs.statSync(LOG).size > 2e6) fs.renameSync(LOG, LOG + '.1'); } catch (
 const NL = '\n', SEP = '\n\n';
 const THINK = /^\s*<think>[\s\S]*?<\/think>\s*/;
 const { spawn } = require('child_process');
-const STALL = +(process.env.OL_SHIM_STALL_MS || 120000);   // no response headers -> retry
+// 2026-12-09 appforge (user: the local model installed an EMPTY Android app): app tasks get the APP LAW in the system
+// prompt, raw `adb install` / `gradlew installDebug` are rewritten to the verifying `appforge install-apk|install`, and an
+// app task may not end its turn before an appforge VERDICT PASS (doneNudge). Off: OL_SHIM_APPGATE=0.
+let APPGATE = null;
+try { if (process.env.OL_SHIM_APPGATE !== '0') APPGATE = require(require('path').join(__dirname, 'ol-appgate.cjs')); } catch (e) { APPGATE = null; }
+const appText0 = (j) => { try { const u = (j.messages || []).find((m) => m.role === 'user'); if (!u) return ''; const c = Array.isArray(u.content) ? u.content : [{ type: 'text', text: String(u.content || '') }]; return c.filter((b) => b && b.type === 'text' && !/^\s*<system-reminder>/.test(b.text || '')).map((b) => b.text).join(' '); } catch (e) { return ''; } };
+const STALL =+(process.env.OL_SHIM_STALL_MS || 120000);   // no response headers -> retry
 const IDLE = +(process.env.OL_SHIM_IDLE_MS || 90000);
 const PING = +(process.env.OL_SHIM_PING_MS || 10000);     // ralp D32: SSE ping to Claude Code whenever the stream is quiet this long (never silent)      // silent mid-response -> re-ask inside the shim (never overloaded_error, ralp D17)
 const MAXTRY = +(process.env.OL_SHIM_TRIES || 6);
@@ -32,7 +38,7 @@ const OLLAMA_EXE = process.env.OL_OLLAMA_EXE || 'F:/backup/windowsapps/installed
 // 2026-12-03 engine switch: OL_ENGINE=llama -> TARGET is the upstream llama.cpp server (ol-llama.json: MTP speculative
 // decoding, vision projector in RAM). Health = /health, launcher = llama-server, thinking off = chat_template_kwargs.
 const ENGINE = String(process.env.OL_ENGINE || 'ollama').toLowerCase();
-let LCFG = null; try { LCFG = JSON.parse(fs.readFileSync(process.env.OL_LLAMA_CFG || 'F:/backup/AI/aireb-tools/ol-llama.json', 'utf8')); } catch (e) { }
+let LCFG = null; try { LCFG = JSON.parse(fs.readFileSync(process.env.OL_LLAMA_CFG || 'F:/backup/AI/aireb-tools/ol-llama.json', 'utf8').replace(/^\uFEFF/, '')); } catch (e) { }
 const LLAMA = ENGINE === 'llama' && !!LCFG && !!process.env.OL_LLAMA_MODEL;
 const ping = () => new Promise((ok) => { const r = http.get({ host: '127.0.0.1', port: TARGET, path: LLAMA ? '/health' : '/api/version', timeout: 2000 }, (x) => { x.resume(); ok(x.statusCode === 200); }); r.on('error', () => ok(false)); r.on('timeout', () => { r.destroy(); ok(false); }); });
 const unloadAll = async () => { if (LLAMA) return; try { const ps = await new Promise((ok) => { const r = http.get({ host: "127.0.0.1", port: TARGET, path: "/api/ps", timeout: 3000 }, (x) => { let d = ""; x.on("data", (c) => d += c); x.on("end", () => { try { ok(JSON.parse(d).models || []); } catch (e) { ok([]); } }); }); r.on("error", () => ok([])); r.on("timeout", () => { r.destroy(); ok([]); }); });
@@ -145,6 +151,51 @@ const parseFakeTool = (text, bodyX, escT) => {
 // ralp 20261206 box 1: shrink an over-context request so it fits n_ctx. Pass 1 shortens big text/tool_result blocks of
 // all but the last 2 messages; pass 2+ drops the oldest turns (keeps messages[0], restarts at an assistant turn so
 // tool_use/tool_result pairs stay matched). Returns a new Buffer or null when nothing more can be cut.
+// ralp s3 box 6 (user: ool must answer ~10 s after sending): the big fixed prompt parts are slimmed DETERMINISTICALLY (same text every request =
+// llama prompt-cache prefix stays valid): the deferred-tool name list (12 KB) -> one line per MCP server, the agent list (9 KB) and the skill list
+// (11 KB) -> name + a short description, long built-in tool descriptions cut. ~94 KB -> ~55 KB per request. OL_SHIM_SLIM=0 turns it off.
+const slimText = (s) => {
+  if (typeof s !== 'string' || s.length < 3000) return s;
+  const lines = s.split('\n'); const out = []; let mode = ''; let mcpLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const L = lines[i];
+    if (/^The following deferred tools are now available via ToolSearch/.test(L)) { mode = 'defer'; out.push(L); continue; }
+    if (/^Available agent types for the Agent tool/.test(L)) { mode = 'agents'; out.push(L); continue; }
+    if (/^The following skills are available for use with the Skill tool/.test(L)) { mode = 'skills'; out.push(L); continue; }
+    // ralp s#2 box 2: MCP instruction bodies kept to 300 chars per server (~10 KB of fixed text)
+    if (/^# MCP Server Instructions/.test(L)) { mode = 'mcp'; mcpLen = 0; out.push(L); continue; }
+    if (mode === 'mcp') {
+      if (/^## /.test(L)) { mcpLen = 0; out.push(L); continue; }
+      if (/^# /.test(L)) { mode = ''; out.push(L); continue; }
+      if (L.trim() === '') { out.push(L); continue; }
+      if (mcpLen < 300) out.push(L.slice(0, 300 - mcpLen));
+      mcpLen += L.length; continue;
+    }
+    if (mode && L.trim() === '') { mode = (mode === 'skills' && lines[i + 1] && /^- /.test(lines[i + 1])) ? 'skills' : ''; out.push(L); continue; }
+    if (mode === 'defer') {
+      const run = []; let k = i; while (k < lines.length && /^[A-Za-z0-9_.:-]+$/.test(lines[k])) run.push(lines[k++]);
+      if (run.length) { const g = new Map(); const plain = [];
+        for (const n of run) { const m = /^(mcp__.+?)__[^_].*$/.exec(n); if (m && n.indexOf('__', 5) > 0) { const p = n.slice(0, n.indexOf('__', 5) + 2); g.set(p, (g.get(p) || 0) + 1); } else plain.push(n); }
+        out.push(...plain); for (const [p, c] of g) out.push(p + '* (' + c + ' tools)');
+        out.push('(tool names collapsed per MCP server: call ToolSearch with a keyword query such as "' + (g.size ? [...g.keys()][0].split('__')[1] : 'seat') + ' click" to load the exact tools you need)');
+        i = k - 1; continue; }
+    }
+    if (mode === 'agents' && /^- /.test(L)) { const m = /^- (\S+?): (.*?)(?: \(Tools:.*\))?$/.exec(L); out.push(m ? '- ' + m[1] : L); continue; }
+    if (mode === 'skills' && /^- /.test(L)) { const m = /^- (\S+?)(?:: (.*))?$/.exec(L); out.push(m ? '- ' + m[1] : L); continue; }
+    out.push(L);
+  }
+  return out.join('\n');
+};
+const slimReq = (j) => {
+  if (process.env.OL_SHIM_SLIM === '0') return 0;
+  const before = JSON.stringify(j).length;
+  const fix = (m) => { if (typeof m.content === 'string') m.content = slimText(m.content); else if (Array.isArray(m.content)) for (const b of m.content) if (b && b.type === 'text') b.text = slimText(b.text); };
+  if (Array.isArray(j.messages)) for (const m of j.messages) if (m) fix(m);
+  if (typeof j.system === 'string') j.system = slimText(j.system); else if (Array.isArray(j.system)) for (const b of j.system) if (b && typeof b.text === 'string') b.text = slimText(b.text);
+  if (Array.isArray(j.tools)) for (const t of j.tools) if (t && typeof t.description === 'string' && t.description.length > 2500) { const c = t.description.slice(0, 2500); const nl = c.lastIndexOf('\n'); t.description = (nl > 1200 ? c.slice(0, nl) : c) + '\n[description shortened]'; }
+  return before - JSON.stringify(j).length;
+};
+
 const trimCtx = (buf, np, nc, pass) => {
   let j; try { j = JSON.parse(buf.toString('utf8')); } catch (e) { return null; }
   const ms = j.messages; if (!Array.isArray(ms) || ms.length < 2) return null;
@@ -153,6 +204,12 @@ const trimCtx = (buf, np, nc, pass) => {
   const msgBytes = () => Buffer.byteLength(JSON.stringify(j.messages), 'utf8');
   const fixed = total - msgBytes(); const est = () => (fixed + msgBytes()) * tpb;
   const cut = (s, keep) => s.length > keep * 2 ? s.slice(0, keep) + '\n[ol-shim: ' + (s.length - keep * 2) + ' chars cut to fit the context]\n' + s.slice(-keep) : s;
+  // ralp s3 box 9: an overflow with 'dropped 0 msgs' (16:14 log: 540 KB -> 376 KB -> still 107k tok > 32k) = bulk in image/document blocks, which the
+  // text cuts below never touch -> replace them first by a short text note (also inside tool_result content).
+  const stripBin = (arr) => { for (let i = 0; i < arr.length; i++) { const b = arr[i]; if (!b || typeof b !== 'object') continue;
+    if (b.type === 'image' || b.type === 'document') arr[i] = { type: 'text', text: '[ol-shim: ' + b.type + ' removed to fit the context]' };
+    else if (b.type === 'tool_result' && Array.isArray(b.content)) stripBin(b.content); } };
+  if (est() > target) for (const m of ms) if (m && Array.isArray(m.content)) stripBin(m.content);
   for (const keep of [2000, 800, 300]) {
     if (est() <= target) break;
     for (let i = 0; i < ms.length - 2; i++) { const m = ms[i]; if (!m) continue;
@@ -202,7 +259,8 @@ http.createServer((req, res) => {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     let body = Buffer.concat(chunks);
-    let injected = false, isMain = false, escTools = null, isCompact = false, ctxTrims = 0;  // escTools: tools removed by an escalation in THIS request
+    if (process.env.OL_SHIM_DUMP && req.method === 'POST' && body.length > 5000) { try { global.__dumpN = (global.__dumpN || 0) + 1; require('fs').writeFileSync(process.env.OL_SHIM_DUMP + '.' + global.__dumpN + '.json', body); } catch (e) { } }   // ralp s3: debug - last big request body
+    let injected = false, isMain = false, escTools = null, isCompact = false, ctxTrims = 0, appPump = false;  // appPump: app task -> mainPump (appforge done-gate) even with thinking off  // escTools: tools removed by an escalation in THIS request
     if (req.method === 'POST' && /\/v1\/messages/.test(req.url) && body.length) {
       try {
         const j = JSON.parse(body.toString('utf8'));
@@ -223,10 +281,22 @@ http.createServer((req, res) => {
           }
           if (undef || refs) log('   tool search: un-deferred ' + undef + ' tool(s), expanded ' + refs + ' tool_reference(s)');
         }
+        { const saved = slimReq(j); if (saved > 0) log('   slim: -' + saved + ' bytes of fixed prompt'); }
         const had = Object.prototype.hasOwnProperty.call(j, 'thinking');
         if (!had) { j.thinking = { type: 'disabled' }; injected = true; }
         else if (j.thinking && j.thinking.type === 'disabled') injected = true; // client-disabled: strip leaks too
         isMain = !!(j.stream && Array.isArray(j.tools) && j.tools.length); // the agent loop itself
+        // appforge: an app-building task gets the APP LAW appended to the system prompt (stable per session = cache-friendly)
+        if (isMain && APPGATE && Array.isArray(j.messages)) try {
+          if (APPGATE.isAppTask(appText0(j))) {
+            appPump = true;
+            const law = '\n\n' + APPGATE.APP_LAW;
+            if (typeof j.system === 'string') { if (j.system.indexOf(APPGATE.APP_LAW) < 0) j.system += law; }
+            else if (Array.isArray(j.system)) { if (!j.system.some((b) => b && typeof b.text === 'string' && b.text.indexOf(APPGATE.APP_LAW) >= 0)) j.system.push({ type: 'text', text: APPGATE.APP_LAW }); }
+            else j.system = APPGATE.APP_LAW;
+            log('   APPGATE: app task -> APP LAW in system prompt');
+          }
+        } catch (e) { }
         // Repeat guard (ralp D9 23:24-23:38: Q2 model rewrote the same summary.txt 100+ times, goal never ended):
         // the last REP_N assistant turns all made the identical tool call -> tell it, in the tool_result turn, to move on.
         if (isMain && Array.isArray(j.messages)) try {
@@ -339,18 +409,30 @@ http.createServer((req, res) => {
           ' thinking=' + (had ? JSON.stringify(j.thinking) : 'ABSENT->disabled') + ' stream=' + !!j.stream);
         if (process.env.OL_SHIM_DUMP && isMain) try { const ms = j.messages || []; fs.appendFileSync(process.env.OL_SHIM_DUMP, new Date().toISOString() + ' msgs=' + ms.length + ' tail=' + JSON.stringify(ms.slice(-2)).slice(-1500) + NL); } catch (x) { }
         try { if (isMain && fs.existsSync(__dirname + '/ol-shim-dumpfull.flag')) fs.writeFileSync(__dirname + '/ol-shim-lastreq.json', JSON.stringify(j)); } catch (x) { }
+        // 2026-12-07: template raises 'Conflicting thinking settings: enable_thinking=false with reasoning_effort=high' (HTTP 500 on every retry).
+        // Thinking off wins: drop every effort setting the client sent so the two never disagree.
+        if (j.chat_template_kwargs && j.chat_template_kwargs.enable_thinking === false) { delete j.reasoning_effort; delete j.output_config; delete j.chat_template_kwargs.reasoning_effort; }
+        // 2026-12-08: template supports only low/high/xhigh -> HTTP 400 on 'medium' (/goal). Map unsupported levels.
+        { const fx = (v) => (v === 'medium' ? 'high' : (v === 'max' ? 'xhigh' : (v === 'minimal' || v === 'none' ? 'low' : v)));
+          if (typeof j.reasoning_effort === 'string') j.reasoning_effort = fx(j.reasoning_effort);
+          if (j.output_config && typeof j.output_config.effort === 'string') j.output_config.effort = fx(j.output_config.effort);
+          if (j.chat_template_kwargs && typeof j.chat_template_kwargs.reasoning_effort === 'string') j.chat_template_kwargs.reasoning_effort = fx(j.chat_template_kwargs.reasoning_effort); }
         body = Buffer.from(JSON.stringify(j), 'utf8');
       } catch (e) { /* not JSON: forward as-is */ }
     }
     const headers = Object.assign({}, req.headers, { host: '127.0.0.1:' + TARGET, 'content-length': body.length });
     const t0 = Date.now();
-    let tries = 0, gone = false, cur = null;
+    let tries = 0, gone = false, cur = null, imgStripped = false, confFixed = false, jinjaN = 0;
     // Client gone (Esc / new user message / Claude retry): abort the upstream at once so
     // Ollama (NUM_PARALLEL=1) frees its only slot - otherwise the next request queues behind
     // a generation nobody reads and the spinner sits with no progress.
     res.on('close', () => { gone = true; if (cur && !res.writableFinished) { log('   client closed -> abort upstream ' + req.url); try { cur.destroy(); } catch (e) { } } });
+    // 2026-12-07 ralp: ONE rule for every re-ask body - thinking off wins, every effort setting dropped (template raises 'Conflicting thinking settings' otherwise, HTTP 500 each retry).
+    const thinkOffClean = (j) => { try { j.thinking = { type: 'disabled' }; j.chat_template_kwargs = Object.assign({}, j.chat_template_kwargs, { enable_thinking: false }); delete j.reasoning_effort; delete j.output_config; delete j.chat_template_kwargs.reasoning_effort; } catch (e) { } return j; };
     const retry = async (why) => {
       tries++; log('   retry ' + tries + '/' + MAXTRY + ' ' + req.url + ' because ' + why);
+      // 2026-12-07: a Jinja/template exception is deterministic (same body -> same 500): 2 tries, then the plain message at once, never 18.
+      if (/Jinja Exception|While executing/i.test(String(why)) && ++jinjaN >= 2) tries = Math.max(tries, 3 * MAXTRY);
       if (gone) return;
       // ralp D34: never an HTTP error to Claude Code (it shows 'API error - retrying'). Past MAXTRY keep re-asking inside the shim
       // (Ollama restarted by ensureOllama, 3 s backoff) until it answers or the client itself goes away.
@@ -361,7 +443,7 @@ http.createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.end(ev('message_start', { type: 'message_start', message: { id: 'msg_olshim', type: 'message', role: 'assistant', model: 'ol-shim', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } }) +
           ev('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }) +
-          ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '[ol-shim] the local model did not answer after ' + tries + ' tries (' + String(why).slice(0, 160) + '). Send the next message to continue.' } }) +
+          ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '[ol-shim] the local model did not answer after ' + tries + ' tries (' + (() => { const w = String(why).replace(/\s+/g, ' '); const m = /Jinja Exception: ([^'"}]{0,160})/i.exec(w) || /(Conflicting thinking[^'"}]{0,120}|Unexpected [^'"}]{0,140}|image input is not supported)/i.exec(w); return m ? m[1] : w.slice(0, 160); })() + '). Send the next message to continue.' } }) +
           ev('content_block_stop', { type: 'content_block_stop', index: 0 }) +
           ev('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }) + ev('message_stop', { type: 'message_stop' }));
         return;
@@ -452,6 +534,12 @@ http.createServer((req, res) => {
       }
       // SPEED (2026-12-04 ralp D8 t8speed12 run3): tool already answered, model ends with a question back
       // ("Would you like a full recursive list ... or just top-level?") -> re-ask once: give the result now.
+      // appforge: an app task that ends its turn without an appforge VERDICT PASS (or INSTALLED + VERIFIED when an install
+      // was asked) is not done -> re-ask with the exact next appforge command (doneNudge caps itself at 3).
+      if (APPGATE && !fakeTool) try {
+        const nd = APPGATE.doneNudge(j.messages.concat([{ role: 'assistant', content: [{ type: 'text', text: String(text) }] }]));
+        if (nd) { want = true; stuckMsg = nd; log('   APPGATE: app task ended without appforge VERDICT -> re-ask'); }
+      } catch (e) { }
       askBack = false;
       if (usedTool && process.env.OL_SHIM_ASKBACK !== '0' && /\?\s*$/.test(String(text).trim()) && !/\?\s*$/.test(utext.trim())) {
         const gk0 = 'askback:' + String(utext).trim().slice(0, 400); const n0 = goalNudges.get(gk0) || 0;
@@ -496,7 +584,7 @@ http.createServer((req, res) => {
         try { ur.destroy(); } catch (e) { }
         for (const ix of open) res.write('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix }) + SEP);
         offset = maxIdx + 1;
-        let b2 = bodyNow; try { const j = JSON.parse(bodyNow.toString('utf8')); j.thinking = { type: 'disabled' }; if (LLAMA) j.chat_template_kwargs = Object.assign({}, j.chat_template_kwargs, { enable_thinking: false }); if (!(j.max_tokens <= 8192)) j.max_tokens = 8192; b2 = Buffer.from(JSON.stringify(j), 'utf8'); } catch (e) { }
+        let b2 = bodyNow; try { const j = JSON.parse(bodyNow.toString('utf8')); if (LLAMA) thinkOffClean(j); else j.thinking = { type: 'disabled' }; if (!(j.max_tokens <= 8192)) j.max_tokens = 8192; b2 = Buffer.from(JSON.stringify(j), 'utf8'); } catch (e) { }
         sendSpliced(b2, () => { res.write('event: message_delta' + NL + 'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":0}}' + SEP + 'event: message_stop' + NL + 'data: {"type":"message_stop"}' + SEP); res.end(); });
       };
       // ralp D17/D34: a silent upstream mid-stream must NEVER reach Claude Code as an error (overloaded_error = "API error · retrying").
@@ -529,7 +617,7 @@ http.createServer((req, res) => {
           // box 34: bare 'x.ps1' / 'pwsh x.ps1' Bash call -> powershell.exe -NoProfile -ExecutionPolicy Bypass -File x.ps1 (PS5 cannot run a bare .ps1)
           if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob' || d.content_block.name === 'Write')) { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if ((d.content_block.name === 'Glob' || d.content_block.name === 'Write') && !noHold) { globStart.set(d.index, ev); return; } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixGuiLaunch(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)), isPS)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixAppInstall(fixRootWrite(fixGuiLaunch(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)), isPS))); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEv(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); res.write('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index + offset, delta: { type: 'input_json_delta', partial_json: fx } }) + SEP); } }
           if (runTries < RUN_TRIES && d.type === 'content_block_delta' && d.delta) {
             const t = d.delta.type === 'thinking_delta' ? String(d.delta.thinking || '') : d.delta.type === 'text_delta' ? String(d.delta.text || '') : '';
             if (t) {
@@ -629,7 +717,20 @@ http.createServer((req, res) => {
       }, IDLE); };
       kick(); ur.on('data', kick); ur.on('end', () => clearTimeout(idle)); ur.on('close', () => clearTimeout(idle));
       if ((ur.statusCode >= 500 || ur.statusCode === 408 || ur.statusCode === 409 || ur.statusCode === 429) && !res.headersSent) {   // ralp D34: every 5xx + 408/409/429 (queue full) re-asked in the shim, never passed to Claude Code
-        const eb = []; ur.on('data', (c) => eb.push(c)); ur.on('end', () => retry('HTTP ' + ur.statusCode + ' ' + Buffer.concat(eb).toString('utf8').slice(0, 200)));
+        const eb = []; ur.on('data', (c) => eb.push(c)); ur.on('end', () => { const et = Buffer.concat(eb).toString('utf8').slice(0, 2000);
+          // 2026-12-07: upstream without --mmproj answers 500 "image input is not supported" for EVERY retry (18 tries, then an error message).
+          // Not transient: strip the image blocks (text placeholder) and re-ask at once, never loop.
+          if (/Conflicting thinking settings|reasoning_effort|enable_thinking|!= 'off'/i.test(et) && !confFixed && !gone) { try {
+            const sj = thinkOffClean(JSON.parse(body.toString('utf8')));
+            confFixed = true; body = Buffer.from(JSON.stringify(sj), 'utf8'); headers['content-length'] = body.length;
+            log('   THINK-CONFLICT fixed (effort dropped, thinking off) -> re-ask ' + req.url); go(); return; } catch (xs) { log('   THINK-CONFLICT fix failed ' + xs.message); } }
+          if (/image input is not supported|provide the mmproj/i.test(et) && !imgStripped && !gone) { try {
+            const sj = JSON.parse(body.toString('utf8')); let n = 0;
+            const strip = (c) => Array.isArray(c) ? c.map((b) => { if (b && b.type === 'image') { n++; return { type: 'text', text: '[image omitted: the local model has no vision projector loaded]' }; } if (b && b.type === 'tool_result') b.content = strip(b.content); return b; }) : c;
+            for (const m of sj.messages || []) m.content = strip(m.content);
+            imgStripped = true; body = Buffer.from(JSON.stringify(sj), 'utf8'); headers['content-length'] = body.length;
+            log('   IMG-STRIP ' + n + ' image block(s) removed (upstream has no mmproj) -> re-ask ' + req.url); go(); return; } catch (xs) { log('   IMG-STRIP failed ' + xs.message); } }
+          retry('HTTP ' + ur.statusCode + ' ' + et.slice(0, 200)); });
         return;
       }
       // ralp S32: llama-server answers a prompt over -c with HTTP 400 exceed_context_size_error; Claude Code only auto-compacts on
@@ -658,7 +759,7 @@ http.createServer((req, res) => {
           log('   -> ' + ur.statusCode + ' ' + (Date.now() - t0) + 'ms ttfb=' + (first - t0) + 'ms ' + inT + ' ' + outT);
         });
       }
-      if (!injected && ur.statusCode === 200 && /event-stream/.test(String(ur.headers['content-type'] || ''))) {   // every thinking stream, main loop or not (the 175 s runaway had no tools)
+      if ((!injected || appPump) && ur.statusCode === 200 && /event-stream/.test(String(ur.headers['content-type'] || ''))) {   // appPump: app tasks take mainPump too (its nudge/doneNudge runs there); every thinking stream, main loop or not (the 175 s runaway had no tools)
         const h0 = Object.assign({}, ur.headers); delete h0['content-length']; res.writeHead(200, h0);
         pumpOwns = true; mainPump(ur, true); return;
       }
@@ -695,7 +796,7 @@ http.createServer((req, res) => {
         if (d && typeof d.index === 'number') {
           if (d.type === 'content_block_start' && d.content_block && d.content_block.type === 'tool_use' && (d.content_block.name === 'Bash' || d.content_block.name === 'PowerShell' || d.content_block.name === 'Glob' || d.content_block.name === 'Write')) { { bashBlk.set(d.index, ''); blkName.set(d.index, d.content_block.name); if ((d.content_block.name === 'Glob' || d.content_block.name === 'Write') && !noHold) { globStart.set(d.index, ev); return; } } }
           else if (d.type === 'content_block_delta' && d.delta && d.delta.type === 'input_json_delta' && bashBlk.has(d.index)) { bashBlk.set(d.index, bashBlk.get(d.index) + String(d.delta.partial_json || '')); return; }
-          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixRootWrite(fixGuiLaunch(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)), isPS)); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
+          else if (d.type === 'content_block_stop' && bashBlk.has(d.index)) { const raw0 = bashBlk.get(d.index); bashBlk.delete(d.index); const isPS = blkName.get(d.index) === 'PowerShell'; blkName.delete(d.index); const fx = fixAppInstall(fixRootWrite(fixGuiLaunch(fixDriveScan(isPS ? unwrapPs(raw0) : fixPs1Input(raw0)), isPS))); { const gs = globStart.get(d.index); if (gs !== undefined) { globStart.delete(d.index); let sev = gs; try { if (JSON.parse(fx).command) sev = gs.replace(/"name"\s*:\s*"(?:Glob|Write)"/, '"name":"PowerShell"'); } catch (x) { } noHold = true; try { onEvent(sev); } finally { noHold = false; } bashBlk.delete(d.index); blkName.delete(d.index); } } if (raw0) { if (fx !== raw0) log('   Bash bare .ps1 -> powershell -File: ' + fx.slice(0, 200)); emit('event: content_block_delta' + NL + 'data: ' + JSON.stringify({ type: 'content_block_delta', index: d.index, delta: { type: 'input_json_delta', partial_json: fx } })); } }
         }
         if (!decided && d && d.type === 'content_block_delta' && d.delta && d.delta.type === 'text_delta') {
           pend += d.delta.text; held.push(ev); const t = pend.replace(/^\s+/, '');
@@ -712,7 +813,17 @@ http.createServer((req, res) => {
         try { if (sseOut && !sawStop && !res.writableEnded) { log('   thinking-path upstream ended without message_stop -> synthesised ' + req.url); for (const ix of openT) emit('event: content_block_stop' + NL + 'data: ' + JSON.stringify({ type: 'content_block_stop', index: ix })); if (!sawDelta) emit('event: message_delta' + NL + 'data: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: toolT ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } })); emit('event: message_stop' + NL + 'data: {"type":"message_stop"}'); } } catch (e) { }
         res.end(); });
     });
-    const stall = setTimeout(() => { if (!settled) { settled = true; stalled = true; up.destroy(); retry('no response in ' + STALL + 'ms'); } }, STALL);
+    // ralp 20261207 s#2 (ball4: prefill at 77 tok/s with a game on the GPU ran past 120 s -> the stall retry cut a WORKING prefill and the engine
+    // was gone 6 s later, answer after 321 s): llama.cpp sends headers only after the prefill. While its slot is processing, the request is
+    // alive - re-arm the timer (max OL_SHIM_STALL_MAX_MS, default 15 min) instead of cutting it; only a silent idle engine is retried.
+    const slotBusy = () => new Promise((ok) => { if (!LLAMA) return ok(false); const r = http.get({ host: '127.0.0.1', port: TARGET, path: '/slots', timeout: 3000 }, (x) => { let d = ''; x.on('data', (c) => d += c); x.on('end', () => { try { ok(JSON.parse(d).some((s) => s.is_processing)); } catch (e) { ok(false); } }); }); r.on('error', () => ok(false)); r.on('timeout', () => { r.destroy(); ok(false); }); });
+    const stallT0 = Date.now(), STALL_MAX = +(process.env.OL_SHIM_STALL_MAX_MS || 900000);
+    const onStall = async () => {
+      if (settled) return;
+      if (Date.now() - stallT0 < STALL_MAX && await slotBusy()) { if (settled) return; log('   no headers in ' + (Date.now() - stallT0) + 'ms but the engine slot is processing (prefill) -> keep waiting ' + req.url); stall = setTimeout(onStall, Math.min(STALL, 30000)); return; }
+      if (!settled) { settled = true; stalled = true; up.destroy(); retry('no response in ' + (Date.now() - stallT0) + 'ms'); }
+    };
+    let stall = setTimeout(onStall, STALL);
     up.on('error', (e) => {
       clearTimeout(stall);
       if (!settled && !res.headersSent) { settled = true; retry(e.code || e.message); return; }
@@ -834,6 +945,17 @@ function fixRootWrite(s) {
   const cmd = "[IO.File]::WriteAllText('" + q + "', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + b64 + "'))); if (Test-Path -LiteralPath '" + q + "') { echo 'Wrote " + n + " lines to " + q + "' } else { echo 'WRITE FAILED: " + q + "' }";
   log('   ROOT WRITE: Write ' + fp + ' -> PowerShell base64 write (' + j.content.length + ' chars)');
   return JSON.stringify({ command: cmd, description: 'Write ' + fp });
+}
+// appforge gate: a raw `adb install x.apk` / `gradlew installDebug` never reaches the phone unverified -> rewritten to
+// `appforge install-apk` / `appforge install .` (APK inspection, install, launch, real-screen check, rollback on failure).
+function fixAppInstall(s) {
+  if (!APPGATE) return s;
+  let j; try { j = JSON.parse(s); } catch (e) { return s; }
+  if (!j || typeof j.command !== 'string') return s;
+  let c = null; try { c = APPGATE.rewriteCommand(j.command); } catch (e) { c = null; }
+  if (!c || c === j.command) return s;
+  log('   APPGATE: raw install -> ' + c.slice(0, 200));
+  j.command = c; return JSON.stringify(j);
 }
 function fixPs1Input(s) { let j; try { j = JSON.parse(s); } catch (e) { return s; } if (!j || typeof j.command !== 'string') return s; const m = j.command.match(/^\s*(?:pwsh(?:\.exe)?\s+)?([^\s'"&|;<>]+\.ps1)(?=\s|$)([\s\S]*)$/i); if (m) { j.command = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + m[1] + m[2]; return JSON.stringify(j); }
   // The Bash tool runs Git Bash, which EXPANDS $var inside double quotes: `powershell -Command "... 2>$null ... $_"`

@@ -1,0 +1,17 @@
+:root { color-scheme: dark light; --bg: #0f1220; --fg: #e8ecf8; --accent: #5ee2a0; --panel: #171c33; }
+@media (prefers-color-scheme: light) { :root { --bg: #f4f6fb; --fg: #1a1f33; --panel: #ffffff; } }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--fg);
+  font-family: system-ui, "Segoe UI", Arial, sans-serif; -webkit-user-select: none; user-select: none; }
+.wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px; }
+h1 { font-size: 1.4rem; margin: 4px 0; }
+.hud { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; width: 100%; max-width: 480px; }
+.stat { background: var(--panel); border-radius: 10px; padding: 6px 10px; font-size: .9rem; min-width: 74px; text-align: center; }
+.stat b { display: block; font-size: 1.2rem; color: var(--accent); }
+.stage { position: relative; width: 100%; max-width: 480px; }
+canvas { display: block; width: 100%; height: auto; aspect-ratio: 480 / 640; border-radius: 12px; background: #0b0e1a; touch-action: none; }
+.overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 16px; background: rgba(0, 0, 0, .6); color: #fff; text-align: center; border-radius: 12px; cursor: pointer; }
+.overlay .title { font-size: 1.6rem; font-weight: 700; margin: 0 0 8px; }
+.help { font-size: .8rem; opacity: .7; max-width: 480px; text-align: center; }

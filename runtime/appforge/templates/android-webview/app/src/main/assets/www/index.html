@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>__APP_NAME__</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="screen">
+    <h1>__APP_NAME__</h1>
+
+    <form id="add-form" class="add-row" autocomplete="off">
+      <input id="item-input" type="text" placeholder="Type an item" aria-label="New item">
+      <button id="add-btn" type="submit">Add</button>
+    </form>
+
+    <p id="count" class="count">0 items</p>
+    <p id="empty" class="empty">Nothing here yet. Type an item above and tap Add.</p>
+    <ul id="item-list" class="items"></ul>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

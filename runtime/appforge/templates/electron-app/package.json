@@ -1,0 +1,15 @@
+{
+  "name": "__APP_SLUG__",
+  "productName": "__APP_NAME__",
+  "version": "1.0.0",
+  "description": "__APP_NAME__ - Windows desktop app built with Electron",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "electron": "45.7.0"
+  }
+}

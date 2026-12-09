@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>__APP_NAME__</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="card">
+    <header>
+      <h1>__APP_NAME__</h1>
+      <p id="counter" class="counter" aria-live="polite">Loading items...</p>
+    </header>
+    <form id="add-form" class="add-row">
+      <label for="new-item" class="sr-only">New item</label>
+      <input id="new-item" type="text" placeholder="Type a new item" autocomplete="off" required>
+      <button type="submit">Add</button>
+    </form>
+    <p id="message" class="message" role="status"></p>
+    <ul id="list" class="list"></ul>
+    <p id="empty" class="empty" hidden>No items yet. Add your first one above.</p>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

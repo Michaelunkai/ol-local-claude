@@ -30,3 +30,8 @@ Thumbs.db
 *.bak
 *.bak-*
 ol-local-claude.codeword.txt
+
+# per-edit backups
+*.pre-*
+.mcp.json
+.multiagents/
