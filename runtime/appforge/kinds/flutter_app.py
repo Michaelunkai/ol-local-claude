@@ -132,6 +132,31 @@ def _fix_dart_tokens(d: Path, mapping: dict):
         f.write_text(txt, encoding="utf-8", newline="")
 
 
+_MSVC_RT_MARK = "CMP0091 NEW"
+_MSVC_RT_LINES = (
+    "# Use /MD (Release) and /MDd (Debug) explicitly. With the OLD CMP0091 default\n"
+    "# the VS generator emitted no runtime and cl linked static libcpmtd with _DEBUG.\n"
+    "cmake_policy(SET CMP0091 NEW)\n"
+    "set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreaded$<$<CONFIG:Debug>:Debug>DLL\")\n"
+)
+
+
+def _fix_windows_runtime(d: Path) -> None:
+    """Idempotently add the MSVC runtime fix right after cmake_minimum_required in windows/CMakeLists.txt."""
+    cm = Path(d) / "windows" / "CMakeLists.txt"
+    if not cm.exists():
+        return
+    txt = cm.read_text(encoding="utf-8")
+    if _MSVC_RT_MARK in txt:
+        return
+    lines = txt.splitlines(keepends=True)
+    for i, ln in enumerate(lines):
+        if ln.strip().lower().startswith("cmake_minimum_required("):
+            lines.insert(i + 1, _MSVC_RT_LINES)
+            cm.write_text("".join(lines), encoding="utf-8")
+            return
+
+
 def scaffold(name: str, d: Path, opts: dict) -> Result:
     d = Path(d)
     try:
@@ -152,6 +177,7 @@ def scaffold(name: str, d: Path, opts: dict) -> Result:
         for sub in ("android", "windows"):
             if (gen / sub).exists():
                 shutil.copytree(gen / sub, d / sub, dirs_exist_ok=True)
+        _fix_windows_runtime(d)
         # Generator TODO comments (applicationId, CMake) are placeholders the shared smell scan flags.
         for f in list((d / "android").rglob("*")) + list((d / "windows").rglob("*")) if (d / "android").exists() else []:
             if f.is_file() and f.suffix.lower() in (".gradle", ".kts", ".txt", ".cmake", ".xml", ".properties"):
@@ -211,6 +237,7 @@ def build(d: Path, opts: dict) -> Result:
     artifacts = [str(apk)]
     notes = "built APK"
     if _has_windows_toolchain():
+        _fix_windows_runtime(d)
         rcw, outw = _flutter(["build", "windows", "--debug"], cwd=d)
         exe = d / WIN_DIR_REL / f"{_ident(d)}.exe"
         if rcw == 0 and exe.exists():
@@ -332,7 +359,10 @@ def post_install(d: Path, opts: dict) -> Result:
         win = _win_mod()
         if not exe.exists() or win is None:
             return Result(False, f"installed exe missing or win_install unavailable: {exe}")
-        texts = win.gui_texts(str(exe), wait=10)
+        # post_install must launch the exe: gui_texts only attaches to an already-running
+        # window, and nothing starts the installed app, so it always read 0 texts.
+        sm = win.smoke_gui(str(exe), wait=20)
+        texts = (getattr(sm, "details", None) or {}).get("texts") or []
         det = {"stdout": "", "texts": list(texts or []), "app": str(exe)}
         if len(det["texts"]) < 2:
             return Result(False, f"installed window shows only {len(det['texts'])} text(s)", details=det)
