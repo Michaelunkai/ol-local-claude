@@ -98,7 +98,8 @@ const fixBashPaths = (evs) => {
     return fx;
   } catch (e) { return evs; }
 };
-let starts = 0, child = null, idle = 0, seen = false, inflight = 0; const T0 = Date.now();
+let starts = 0, child = null, idle = 0, seen = false, inflight = 0, lastReq = Date.now(); const T0 = Date.now();
+const IDLE_EXIT_MS = +(process.env.OL_GUARD_IDLE_MS || 300000); // never exit within 5 min of the last request (was ~1 s -> front port ECONNREFUSED mid-session)
 function spawnShim() {
   starts++;
   const ch = spawn(process.execPath, [SHIM, String(INNER), TARGET], { stdio: 'ignore', windowsHide: true, env: process.env });
@@ -113,7 +114,7 @@ const ensureShim = () => checking || (checking = (async () => {
 })().finally(() => { checking = null; }));
 async function tick() {
   const n = sessions();
-  if (n === 0 && inflight === 0) { if (++idle >= 7 && (seen || Date.now() - T0 > 60000)) { log('no live ol session ~1 s -> guard exits'); process.exit(0); } }
+  if (n === 0 && inflight === 0) { if (++idle >= 7 && (seen || Date.now() - T0 > 60000) && Date.now() - lastReq > IDLE_EXIT_MS) { log('no live ol session + idle ' + Math.round(IDLE_EXIT_MS / 1000) + ' s -> guard exits'); process.exit(0); } }
   else { idle = 0; if (n) seen = true; }
   await ensureShim();
   setTimeout(tick, 150);
@@ -121,6 +122,7 @@ async function tick() {
 
 // ---- front ----
 function handle(req, res) {
+  lastReq = Date.now();
   const chunks = []; req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     const body = Buffer.concat(chunks); inflight++;

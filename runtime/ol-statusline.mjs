@@ -14,7 +14,9 @@ try {
   const t = JSON.parse(fs.readFileSync(process.env.OL_TPS_FILE || 'F:/backup/AI/aireb-tools/ol-tps.json', 'utf8'));
   const fresh = (Date.now() - t.ts) < 2500;
   if (fresh && t.live && t.phase === 'prefill') meter = '\u23F3 reading prompt ' + (t.wait_ms / 1000).toFixed(1) + 's';
+  else if (fresh && t.live && t.phase === 'gen' && +t.tps < 0.5) meter = '\u25B6 stalled \u00B7 ' + n(t.tokens) + ' tok';   // no token in the last 2 s: say so, never a silent 0.0
   else if (fresh && t.live && t.phase === 'gen') meter = '\u25B6 ' + (+t.tps).toFixed(1) + ' tok/s \u00B7 ' + n(t.tokens) + ' tok';
+  else if (t.live && !fresh) meter = '\u26A0 meter stale ' + ((Date.now() - t.ts) / 1000).toFixed(1) + 's';   // shim meter not updating while a request is live
   else if (t.last_tps > 0) meter = 'last ' + (+t.last_tps).toFixed(1) + ' tok/s \u00B7 ' + n(t.last_tokens) + ' tok' + (t.ttft_ms ? ' \u00B7 first token ' + (t.ttft_ms / 1000).toFixed(1) + 's' : '');
   if (t.total > 0) meter += ' \u00B7 \u03A3 ' + n(t.total) + ' tok';
 } catch {}

@@ -4,7 +4,7 @@
   "port": 21439,
   "mmproj": "F:/backup/windowsapps/installed/llama.cpp/models/qwen3.6-35b-a3b-mmproj-F16.gguf",
   "args": ["--host", "127.0.0.1", "--no-webui", "--offline", "-c", "131072", "-np", "3",
-           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on", "-b", "2048", "-ub", "1024", "-fitt", "128",
-           "-t", "8", "--prio", "1", "--spec-type", "draft-mtp,ngram-mod", "--no-mmproj-offload", "--load-mode", "none"]
+           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on", "-b", "2048", "-ub", "2048", "-fitt", "128",
+           "-t", "8", "--prio", "0", "--spec-type", "draft-mtp,ngram-mod", "--no-mmproj-offload", "--load-mode", "none", "--no-repack"]
 }
 
