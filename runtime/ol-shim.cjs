@@ -73,8 +73,8 @@ const goalNudges = new Map();
 //   tps = real-time rate over the last 2 s (0 when the stream stalls), tokens = this reply so far, total = all tokens this ol session.
 // Token count = streamed deltas x ratio (ratio learned from the exact usage.output_tokens at each end, so multi-token deltas still count right).
 const TPSF = process.env.OL_TPS_FILE || 'F:/backup/AI/aireb-tools/ol-tps.json';
-const M = { act: 0, phase: 'idle', t0: 0, first: 0, n: 0, hist: [], total: 0, ratio: 1, lastTps: 0, lastTok: 0, lastTtft: 0, lastAct: 0 };
-try { const p = JSON.parse(fs.readFileSync(TPSF, 'utf8')); if (p && +p.total > 0) { M.total = +p.total; M.lastTps = +p.last_tps || 0; M.lastTok = +p.last_tokens || 0; M.lastTtft = +p.ttft_ms || 0; } } catch (e) { }   // persist Σ session total + last-gen meter across a shim restart so the status line never looks reset to 0
+const M = { act: 0, phase: 'idle', t0: 0, first: 0, n: 0, hist: [], total: 0, totalIn: 0, curIn: 0, seq: 0, ratio: 1, lastTps: 0, lastTok: 0, lastTtft: 0, lastAct: 0 };
+try { const p = JSON.parse(fs.readFileSync(TPSF, 'utf8')); if (p && +p.total > 0) { M.total = +p.total; M.totalIn = +p.total_in || 0; M.lastTps = +p.last_tps || 0; M.lastTok = +p.last_tokens || 0; M.lastTtft = +p.ttft_ms || 0; } } catch (e) { }   // persist Σ session total + last-gen meter across a shim restart so the status line never looks reset to 0
 let mTimer = null;
 const mWrite = () => { try {
   const now = Date.now();
@@ -82,22 +82,26 @@ const mWrite = () => { try {
   while (M.hist.length && now - M.hist[0][0] > 2000) M.hist.shift();
   const tok = Math.round(M.n * M.ratio);
   let tps = 0; if (M.phase === 'gen' && M.hist.length) { const h0 = M.hist[0], dt = (now - h0[0]) / 1000; tps = dt >= 0.3 ? (M.n - h0[1]) * M.ratio / dt : (M.first && now - M.first > 300 ? tok / ((now - M.first) / 1000) : 0); }
-  fs.writeFileSync(TPSF, JSON.stringify({ live: M.act > 0, phase: M.act > 0 ? M.phase : 'idle', tps: +tps.toFixed(1), tokens: tok, wait_ms: M.phase === 'prefill' ? now - M.t0 : 0,
-    ttft_ms: M.lastTtft, last_tps: M.lastTps, last_tokens: M.lastTok, total: M.total + (M.act > 0 ? tok : 0), ts: now }));
+  const out = JSON.stringify({ live: M.act > 0, phase: M.act > 0 ? M.phase : 'idle', tps: +tps.toFixed(1), tokens: tok, wait_ms: M.phase === 'prefill' ? now - M.t0 : 0,
+    ttft_ms: M.lastTtft, last_tps: M.lastTps, last_tokens: M.lastTok, total: M.total + (M.act > 0 ? tok : 0), total_in: M.totalIn + (M.act > 0 ? M.curIn : 0), in_tokens: M.act > 0 ? M.curIn : 0, seq: ++M.seq, ts: now });
+  // 2026-12-10 meter hardening: ATOMIC write (tmp + rename) so the status line never reads a half-written file (torn read = 'tok/s: -' flicker); direct write only if rename is refused
+  try { fs.writeFileSync(TPSF + '.tmp', out); fs.renameSync(TPSF + '.tmp', TPSF); } catch (e2) { fs.writeFileSync(TPSF, out); }
 } catch (e) { } };
-const meterBegin = () => { M.act++; M.lastAct = Date.now(); if (M.act === 1) { M.phase = 'prefill'; M.t0 = Date.now(); M.first = 0; M.n = 0; M.hist = []; } if (!mTimer) mTimer = setInterval(mWrite, 250); mWrite(); };
+const meterBegin = () => { M.act++; M.lastAct = Date.now(); if (M.act === 1) { M.phase = 'prefill'; M.t0 = Date.now(); M.first = 0; M.n = 0; M.hist = []; M.curIn = 0; } if (!mTimer) mTimer = setInterval(mWrite, 250); mWrite(); };
 const meterEnd = (outTok) => { if (M.act <= 0) return; M.act--; if (M.act > 0) return;
   if (M.first) { const el = (Date.now() - M.first) / 1000; const tok = outTok && outTok > M.n * 0.5 ? outTok : Math.round(M.n * M.ratio);
     if (outTok && M.n) M.ratio = Math.max(1, Math.min(4, outTok / M.n));
     if (el > 0.2) M.lastTps = +(tok / el).toFixed(1); M.lastTok = tok; M.lastTtft = M.first - M.t0; M.total += tok; }
+  M.totalIn += M.curIn; M.curIn = 0;
   M.phase = 'idle'; clearInterval(mTimer); mTimer = null; mWrite(); };
 // upstream request with the meter attached (only /v1/messages, not count_tokens)
 const mreq = (opts, cb) => {
   if (!/^\/v1\/messages(?!\/count_tokens)/.test(String(opts.path || ''))) return http.request(opts, cb);
   meterBegin(); let fin = false; const end = (o) => { if (!fin) { fin = true; meterEnd(o); } };
   const rq = http.request(opts, (r) => {
-    const sse = r.statusCode === 200 && /event-stream/.test(String(r.headers['content-type'] || '')); let tl = '';
+    const sse = r.statusCode === 200 && /event-stream/.test(String(r.headers['content-type'] || '')); let tl = ''; let gotIn = false;
     r.on('data', (c) => { const s = c.toString('utf8'); tl = (tl + s).slice(-2048); if (!sse) return;
+      if (!gotIn) { const mi = s.match(/"input_tokens": ?(\d+)/); if (mi) { gotIn = true; M.curIn = +mi[1]; } }
       const k = (s.match(/"type": ?"content_block_delta"/g) || []).length; if (k) { const now = Date.now(); M.lastAct = now; if (!M.first) { M.first = now; M.phase = 'gen'; } M.n += k; M.hist.push([now, M.n]); } });
     const done = () => { const m = (tl.match(/"output_tokens": ?(\d+)/g) || []).pop(); end(m ? +m.split(':')[1] : 0); };
     r.on('end', done); r.on('close', done); r.on('error', done);
