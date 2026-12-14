@@ -1,0 +1,6 @@
+{
+  "_note": "ool4 FAST profile (2026-12-07, measured): cuda13.5 build (official b13036 win-cuda-13.5 + cudart DLLs). 65536 ctx, n-cpu-moe 15, ub 256, ngl 99, ngram-mod. Measured 61.1 tok/s cold / 62.0 warm (512-tok generations) on the RTX 5080. Base of the ool4 tier ladder: ool4-gen-tiers.ps1 writes ool4-llama-t1..t3.json from this file. Restored 2026-12-14 after the F:\\backup data loss (content recovered from session transcripts).",
+  "exe": "F:/backup/AI/llama-b13036-cuda13.5/llama-server.exe",
+  "port": 21449,
+  "args": ["--no-repack", "--load-mode", "none", "-tb", "8", "--host", "127.0.0.1", "--no-webui", "--offline", "-c", "65536", "-np", "1", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on", "-b", "2048", "-ub", "256", "-t", "8", "--prio", "0", "-ngl", "99", "--n-cpu-moe", "15", "-fitt", "1536", "--jinja", "--spec-type", "ngram-mod"]
+}

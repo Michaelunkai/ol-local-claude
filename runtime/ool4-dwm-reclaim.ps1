@@ -1,0 +1,3 @@
+# ool4-dwm-reclaim.ps1 - restarts dwm.exe to free leaked VRAM. Runs elevated, ONLY when OOL_ALLOW_DWM_RESTART=1 (off by default: blanks the screen).
+$log = 'F:\backup\AI\aireb-tools\ool4-dwm-reclaim.log'
+try { "$(Get-Date -f s) dwm restart requested" | Add-Content $log; Get-Process dwm -ErrorAction Stop | Stop-Process -Force; "$(Get-Date -f s) dwm stopped (winlogon respawns it)" | Add-Content $log } catch { "$(Get-Date -f s) ERR $($_.Exception.Message)" | Add-Content $log }

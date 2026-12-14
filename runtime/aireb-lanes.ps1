@@ -216,7 +216,7 @@ function Test-AirebTemplateVerified {
 # Everything is discovered at launch, so new synced plugins/skills appear without edits. Works on PS 5.1 and 7.
 function Get-AirebParityPluginArgs {
     $dirs = New-Object System.Collections.Generic.List[string]
-    $home2 = Join-Path $env:USERPROFILE '.claude'
+    $home2 = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude'   # 2026-12-14: not $env:USERPROFILE - some terminals redirect it (seen: ...\ollama\config)
     # 1) account-synced plugins (ralp, ruflo-ai-team, desktop-commander, agentic-council, ...)
     $ps = Join-Path $home2 'plugins\synced'
     if (Test-Path -LiteralPath $ps) {
@@ -226,7 +226,7 @@ function Get-AirebParityPluginArgs {
     }
     # 2) inline plugin dirs (settings.json env CLAUDE_CODE_PLUGIN_DIRS; the desktop app sets the same list)
     $pd = $env:CLAUDE_CODE_PLUGIN_DIRS
-    if (-not $pd) { try { $pd = (Get-Content -LiteralPath (Join-Path $home2 'settings.json') -Raw | ConvertFrom-Json).env.CLAUDE_CODE_PLUGIN_DIRS } catch { } }
+    if (-not $pd) { try { $pd = (Get-Content -LiteralPath (Join-Path $home2 'settings.json') -Raw -ErrorAction Stop | ConvertFrom-Json).env.CLAUDE_CODE_PLUGIN_DIRS } catch { } }
     if ($pd) { foreach ($d in ($pd -split ';')) { if ($d -and (Test-Path -LiteralPath $d)) { $dirs.Add($d) } } }
     # 3) account-synced Anthropic skills -> wrapper plugin 'anthropic-skills' (junction re-pointed to the newest sync dir)
     $ss = Join-Path $home2 'skills\synced'
@@ -658,14 +658,13 @@ function ol {
     if ($olEng -eq 'llama' -and $env:OL_MODEL) {
         try {
             $olJson = $env:OL_LLAMA_JSON; if (-not $olJson) { $olJson = 'F:\backup\AI\aireb-tools\ol-llama.json' }   # ol2 lane sets OL_LLAMA_JSON=ol2-llama.json (gpt-oss, no draft-mtp/mmproj, full-GPU)
-            $lc = Get-Content -LiteralPath $olJson -Raw | ConvertFrom-Json
-            $store = [Environment]::GetEnvironmentVariable('OLLAMA_MODELS', 'User'); if (-not $store) { $store = 'F:\backup\windowsapps\installed\ollama\models' }
-            $nm = $env:OL_MODEL; if ($nm -notmatch ':') { $nm += ':latest' }
-            $parts = $nm -split ':', 2; $repo = $parts[0]; if ($repo -notmatch '/') { $repo = 'library/' + $repo }; if ($repo -notmatch '^[^/]+\.[^/]+/') { $repo = 'registry.ollama.ai/' + $repo }
-            $layer = @((Get-Content -LiteralPath (Join-Path $store ('manifests\' + ($repo -replace '/', '\') + '\' + $parts[1])) -Raw | ConvertFrom-Json).layers | Where-Object { $_.mediaType -eq 'application/vnd.ollama.image.model' })[0]
-            $lbp = Join-Path $store ('blobs\' + (([string]$layer.digest) -replace ':', '-'))
-            if (-not (Test-Path -LiteralPath $lc.exe) -or -not (Test-Path -LiteralPath $lbp)) { $lc = $null }
+            $lc = Get-Content -LiteralPath $olJson -Raw -ErrorAction Stop | ConvertFrom-Json
+            $lbp = Get-AirebModelBlob $env:OL_MODEL
+            if (-not $lbp -or -not (Test-Path -LiteralPath $lc.exe) -or -not (Test-Path -LiteralPath $lbp)) { $lc = $null }
         } catch { $lc = $null }
+        # 2026-12-14: a pinned lane (ool4/ol2 set OL_LLAMA_JSON) whose engine json/exe/model blob is missing must FAIL RED here,
+        # never drift into the Ollama path (it 'patched' a model that was not even installed and started claude on nothing).
+        if (-not $lc -and $env:OL_LLAMA_JSON -and $env:OL_NO_FALLBACK -eq '1') { Write-Host ('ol: engine config, llama-server.exe or model blob missing for ' + $env:OL_MODEL + ' (' + $env:OL_LLAMA_JSON + ') - run ool-repair.ps1') -ForegroundColor Red; return 1 }
     }
     if ($lc) {
         # ENGINE PORT: json 'port' is preferred ($env:OL_LLAMA_PORT pins one). Reuse it only when OUR llama-server there
@@ -907,9 +906,26 @@ function Get-Ool4Tps {
 function Get-Ool4Blob {
     param([string]$Model)
     $store = [Environment]::GetEnvironmentVariable('OLLAMA_MODELS', 'User'); if (-not $store) { $store = 'F:\backup\windowsapps\installed\ollama\models' }
-    $parts = $Model -split ':', 2; $repo = $parts[0]; if ($repo -notmatch '^[^/]+\.[^/]+/') { $repo = 'registry.ollama.ai/' + $repo }
-    $layer = @((Get-Content -LiteralPath (Join-Path $store ('manifests\' + ($repo -replace '/', '\') + '\' + $parts[1])) -Raw | ConvertFrom-Json).layers | Where-Object { $_.mediaType -eq 'application/vnd.ollama.image.model' })[0]
-    return (Join-Path $store ('blobs\' + (([string]$layer.digest) -replace ':', '-')))
+    return (Get-AirebModelBlob $Model $store)
+}
+function Get-AirebModelBlob {
+    # Ollama model tag -> its GGUF blob path, or $null when the manifest/blob is missing (never a half path).
+    # Looks in manifests\ AND manifests-v2\ (newer Ollama builds write the v2 tree).
+    param([string]$Model, [string]$Store)
+    if (-not $Store) { $Store = [Environment]::GetEnvironmentVariable('OLLAMA_MODELS', 'User'); if (-not $Store) { $Store = 'F:\backup\windowsapps\installed\ollama\models' } }
+    $nm = $Model; if ($nm -notmatch ':') { $nm += ':latest' }
+    $parts = $nm -split ':', 2; $repo = $parts[0]; if ($repo -notmatch '/') { $repo = 'library/' + $repo }; if ($repo -notmatch '^[^/]+\.[^/]+/') { $repo = 'registry.ollama.ai/' + $repo }
+    foreach ($md in 'manifests', 'manifests-v2') {
+        $mf = Join-Path $Store ($md + '\' + ($repo -replace '/', '\') + '\' + $parts[1])
+        if (-not (Test-Path -LiteralPath $mf)) { continue }
+        try {
+            $layer = @((Get-Content -LiteralPath $mf -Raw -ErrorAction Stop | ConvertFrom-Json).layers | Where-Object { $_.mediaType -eq 'application/vnd.ollama.image.model' })[0]
+            if (-not $layer.digest) { continue }
+            $b = Join-Path $Store ('blobs\' + (([string]$layer.digest) -replace ':', '-'))
+            if (Test-Path -LiteralPath $b -PathType Leaf) { return $b }
+        } catch { }
+    }
+    return $null
 }
 function Stop-Ool4Engine {
     Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'ol-shim' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -1048,7 +1064,23 @@ function Select-Ool4TierOld {
     } elseif ($tps -ge 60) { Write-Host ("ool: engine {0:N1} tok/s (ok, tier {1})" -f $tps, $tier) -ForegroundColor DarkGray }
     return "$T\ool4-llama-t$tier.json"
 }
+function Test-Ool4Kit {
+    # 2026-12-14 SELF-HEAL: F:\backup once lost the whole kit (tools dir, tier files, engine, model) and ool spewed 40 red errors.
+    # Missing piece -> ool-repair.ps1 (F: copy, else the C:\Users\Admin\.local\bin copy) restores it; still missing -> $false.
+    $T = 'F:\backup\AI\aireb-tools'
+    $kit = @('F:\backup\AI\AI-Rebuild\aireb-lanes.ps1', "$T\ool4-llama-t1.json", "$T\ool4-llama-t2.json", "$T\ool4-llama-t3.json", "$T\ol-shim.cjs", "$T\ol-shim-guard.cjs", "$T\ol-mcp.json", "$T\ool4-watchdog.ps1", 'F:\backup\AI\llama-b13036-cuda13.5\llama-server.exe')
+    $miss = @($kit | Where-Object { -not (Test-Path -LiteralPath $_) })
+    $blob = $null; try { $blob = Get-Ool4Blob 'hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M' } catch { }
+    if (-not $blob -or -not (Test-Path -LiteralPath $blob)) { $miss += 'model blob' }
+    if (-not $miss.Count) { return $true }
+    Write-Host ('ool: kit incomplete (' + (($miss | ForEach-Object { Split-Path $_ -Leaf }) -join ', ') + ') - self-repair...') -ForegroundColor Yellow
+    $rp = "$T\ool-repair.ps1"; if (-not (Test-Path -LiteralPath $rp)) { $rp = Join-Path $env:USERPROFILE '.local\bin\ool-repair.ps1' }
+    if (-not (Test-Path -LiteralPath $rp)) { $rp = 'C:\Users\Admin\.local\bin\ool-repair.ps1' }
+    if (Test-Path -LiteralPath $rp) { & powershell -NoProfile -ExecutionPolicy Bypass -File $rp | Out-Host; return ($LASTEXITCODE -eq 0) }
+    Write-Host 'ool: ool-repair.ps1 not found anywhere - cannot self-repair' -ForegroundColor Red; return $false
+}
 function ool4 {
+    if (-not (Test-Ool4Kit)) { Write-Host 'ool: kit is incomplete - not starting (see the lines above)' -ForegroundColor Red; $global:LASTEXITCODE = 1; return 1 }
     $keys = 'OL_MODEL', 'OL_LLAMA_JSON', 'OL_ENGINE', 'OL_LEAN', 'OL_GUARD_PORT', 'OL_LLAMA_CFG', 'OL_SHIM_INNER', 'OL_NO_FALLBACK', 'OL_WARM_MIN'
     $prev = @{}; foreach ($k in $keys) { $prev[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
     # ralp s2b (user: ool must begin ~10 s after sending): keep the engine WARM 120 min after ool exits (a cold 20 GB model load takes ~40 s); OOL4_WARM_MIN=<min> overrides, 0 = stop at exit
